@@ -1,0 +1,3 @@
+# Windows git may turn line endings into CRLF, and then ./kiln will not start. Keep them as they are.
+* text=auto eol=lf
+*.png binary
