@@ -61,14 +61,11 @@ jobs:
         with: { name: mug-windows-wsl, path: 'C:\mug' }
   mac:
     # only the Intel Mac computers can run a container here
-    runs-on: macos-15-intel
-    timeout-minutes: 25
+    runs-on: macos-26-intel
+    timeout-minutes: 15
     steps:
-      - name: A container app
-        run: |
-          brew install -q colima docker 2>&1 | tail -5
-          colima start --cpu 3 --memory 6 2>&1 | tail -5
-          docker version | head -20
+      - uses: docker/setup-docker-action@73d4724fbf5a35e09681793722cf06186c27f833 # v5.8.0
+        timeout-minutes: 8
       - name: The steps a person types in Terminal
         run: |
           mkdir -p "$HOME/kiln-work"
@@ -77,7 +74,9 @@ jobs:
             apt-get update -qq && apt-get install -qq -y git ca-certificates >/dev/null
             git clone -q https://github.com/hanos1987/vibe
             git clone -q https://github.com/hanos1987/kiln
-            cd kiln && ./kiln build examples/mug.vibe'
+            cd kiln && ./kiln build examples/mug.vibe
+            cp out/mug.glb out/mug-sheet.png /tmp/ && sha256sum /tmp/mug*'
+          ls -la "$HOME/kiln-work/kiln/out"
           cd "$HOME/kiln-work/kiln/out" && shasum -a 256 mug.glb mug-sheet.png | tee sums.txt
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with: { name: mug-mac-container, path: '~/kiln-work/kiln/out/*.*' }
