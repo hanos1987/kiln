@@ -30,6 +30,7 @@ $$ SHEET_BAR s64 = 44
     $ q *%Paint = &k.paints.p[p.paint]
     mats[i] = %RMat{ rough: q.rough, metal: q.metal, glow: q.glow }
     $ m *%Mesh = &p.m
+    $ own *f32 = kiln_own(p)
     $~ ns %Vec<f32> = mesh_normals(m, p.crease)
     cp(*u8(nrm + (at * 9)), *u8(ns.p), m.nt * 36)
     vfree(&ns)
@@ -41,7 +42,7 @@ $$ SHEET_BAR s64 = 44
         pos[o] = m.v[v]
         pos[o + 1] = m.v[v + 1]
         pos[o + 2] = m.v[v + 2]
-        kiln_color(k, p, f64(m.v[v]), f64(m.v[v + 1]), f64(m.v[v + 2]), col + o)
+        kiln_color(k, p, f64(own[v]), f64(own[v + 1]), f64(own[v + 2]), col + o)
       }
     }
     at += m.nt

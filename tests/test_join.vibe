@@ -1,0 +1,245 @@
+; test_join.vibe: spots, joins, bars and copies on shapes whose answers can be worked out by hand. The sink
+; depths are checked with the description's own measurements. One line a check; exits 1 when any fails.
+<<"join.vibe"
+<<"describe.vibe"
+
+$~ tj_bad s64 = 0
+
+@ tj_say (name %Str, ok b) v {
+  ? ok {
+    \print("ok    {}\n", name)
+  } : {
+    \print("FAIL  {}\n", name)
+    tj_bad += 1
+  }
+}
+
+@ tj_near (name %Str, got f64, want f64, tol f64) v {
+  tj_say(name, fabs(got - want) <= tol)
+  ? !(fabs(got - want) <= tol) {
+    \print("        got {}, wanted {}\n", got, want)
+  }
+}
+
+; a spot must be within tol mm of x, y, z and face within deg degrees of nx, ny, nz
+@ tj_spot (name %Str, s %Spot, x f64, y f64, z f64, nx f64, ny f64, nz f64, tol f64, deg f64) v {
+  $ away f64 = hypot(hypot(s.p.x - x, s.p.y - y), s.p.z - z)
+  $ facing f64 = (((s.n.x * nx) + (s.n.y * ny)) + (s.n.z * nz)) / hypot(hypot(nx, ny), nz)
+  $ ok b = (away <= tol) && (facing >= cos(((deg + 0.001) * M_PI) / 180.0))
+  tj_say(name, ok)
+  ? !ok {
+    \print("        at {} {} {} facing {} {} {}, {} mm off\n", s.p.x, s.p.y, s.p.z, s.n.x, s.n.y, s.n.z, away)
+  }
+}
+
+@ tj_new () %Kiln {
+  $~ k %Kiln = kiln_new()
+  k.paint(0x808080, 0.5)
+  ^ k
+}
+
+; how deep the description says that parts a and c overlap, to 0.1 mm (0.01 below 1 mm); -1 when it doesn't
+@ tj_depth (k *%Kiln, a s64, c s64) f64 {
+  $~ two %Kiln = tj_new()
+  two.part("a", k.parts.p[a].m, 0)
+  two.part("c", k.parts.p[c].m, 0)
+  $~ d %Ds = ds_new(&two)
+  $ text %Str = ds_text(&d, "two", 0)
+  $ words %Str = "a: overlaps c by about "
+  $ at s64 = sfind(text, words)
+  ? at < 0 {
+    ^ -1.0
+  }
+  ^ sfloat(%Str{ p: text.p + (at + words.n), n: text.n - (at + words.n) })
+}
+
+@ tj_spots () v {
+  $~ k %Kiln = tj_new()
+  $ box s64 = k.part("box", mesh_box(40.0, 20.0, 30.0), 0)
+  tj_spot("box, right side", k.side(box, 0.0, 0.5), 20.0, 0.0, 15.0, 1.0, 0.0, 0.0, 0.001, 0.1)
+  tj_spot("box, front, near the top", k.side(box, 270.0, 0.9), 0.0, -10.0, 27.0, 0.0, -1.0, 0.0, 0.001, 0.1)
+  tj_spot("box, at a slant", k.side(box, 20.0, 0.0), 20.0, 20.0 * tan(M_PI / 9.0), 0.0, 1.0, 0.0, 0.0, 0.001, 0.1)
+  tj_spot("box, top off center", k.top(box, 12.0, -4.0), 12.0, -4.0, 30.0, 0.0, 0.0, 1.0, 0.001, 0.1)
+  tj_spot("box, bottom", k.bottom(box, -12.0, 4.0), -12.0, 4.0, 0.0, 0.0, 0.0, -1.0, 0.001, 0.1)
+
+  $ can s64 = k.part("can", mesh_cylinder(25.0, 60.0, 64), 0)
+  tj_spot("cylinder, back", k.side(can, 90.0, 0.25), 0.0, 25.0, 15.0, 0.0, 1.0, 0.0, 0.001, 1.0)
+  ; 64 sides: the flats are up to 25 * (1 - cos(180 / 64)) = 0.03 mm inside the true circle
+  tj_spot("cylinder, between corners", k.side(can, 32.8125, 0.5), 25.0 * cos(0.572686), 25.0 * sin(0.572686), 30.0, cos(0.572686), sin(0.572686), 0.0, 0.031, 1.0)
+
+  ; from radius 30 at the bottom to 10 at 40 mm up: it faces up by 20 for every 40 out
+  $ cone s64 = k.part("cone", mesh_cone(30.0, 10.0, 40.0, 64), 0)
+  tj_spot("cone, left", k.side(cone, 180.0, 0.25), -25.0, 0.0, 10.0, -40.0, 0.0, 20.0, 0.001, 1.0)
+
+  $ spike s64 = k.part("spike", mesh_cone(10.0, 0.0, 40.0, 48), 0)
+  tj_spot("the tip of a spike", k.top(spike, 0.0, 0.0), 0.0, 0.0, 40.0, 0.0, 0.0, 1.0, 0.001, 0.1)
+
+  $ ball s64 = k.part("ball", mesh_sphere(20.0, 96, 48), 0)
+  $ h f64 = sqrt(300.0)
+  tj_spot("ball, three quarters up", k.side(ball, 0.0, 0.75), h, 0.0, 30.0, h, 0.0, 10.0, 0.03, 1.0)
+  tj_spot("ball, seen from above", k.top(ball, 0.0, 10.0), 0.0, 10.0, 20.0 + h, 0.0, 10.0, h, 0.03, 1.0)
+
+  ; an open vase: foot 20, belly 40 at z 40, neck 15 at z 90, wall 3. Its box is 40 wide at every height
+  $ rz [18]f32 = [0.0, 0.0,  20.0, 0.0,  40.0, 40.0,  15.0, 90.0,  20.0, 100.0,  17.0, 100.0,  12.0, 90.0,  37.0, 40.0,  0.0, 5.0]
+  $ vase s64 = k.part("vase", mesh_lathe(&rz[0], 9, 96), 0)
+  k.crease(vase, 10.0)
+  tj_spot("vase, half way up its foot", k.side(vase, 0.0, 0.2), 30.0, 0.0, 20.0, 40.0, 0.0, -20.0, 0.001, 1.0)
+  tj_spot("vase, on its shoulder", k.side(vase, 0.0, 0.65), 27.5, 0.0, 65.0, 50.0, 0.0, 25.0, 0.001, 1.0)
+  tj_spot("vase, the floor inside", k.top(vase, 0.0, 0.0), 0.0, 0.0, 5.0, 0.0, 0.0, 1.0, 0.001, 0.5)
+  tj_spot("vase, its rim", k.top(vase, 18.5, 0.0), 18.5, 0.0, 100.0, 0.0, 0.0, 1.0, 0.001, 0.1)
+
+  ; a post of 10 x 10 x 100 that leans 30 degrees to the right: half way up, its middle is at x = 25
+  $~ m %Mesh = mesh_box(10.0, 10.0, 100.0)
+  mesh_rotate_y(&m, 30.0)
+  $ lean s64 = k.part("post", m, 0)
+  $ z f64 = 50.0 * cos(M_PI / 6.0)
+  tj_spot("leaning post, half way up", k.side(lean, 0.0, 0.5), (z * tan(M_PI / 6.0)) + (5.0 / cos(M_PI / 6.0)), 0.0, z, cos(M_PI / 6.0), 0.0, -0.5, 0.001, 0.1)
+
+  ; stretched: a cylinder of 25 x 60 made 50 x 25 x 30
+  $~ e %Mesh = mesh_cylinder(25.0, 60.0, 64)
+  mesh_scale(&e, 2.0, 1.0, 0.5)
+  $ oval s64 = k.part("oval", e, 0)
+  tj_spot("stretched, right", k.side(oval, 0.0, 0.5), 50.0, 0.0, 15.0, 1.0, 0.0, 0.0, 0.001, 1.5)
+  tj_spot("stretched, back", k.side(oval, 90.0, 0.5), 0.0, 25.0, 15.0, 0.0, 1.0, 0.0, 0.001, 1.5)
+
+  ; a solid ball, moved
+  $ s *%Sdf = &k.s
+  $ egg s64 = k.solid("egg", s.sdf_move(s.sdf_sphere(20.0), 5.0, 0.0, 0.0), 0, 1.0, 0)
+  tj_spot("solid ball, front", k.side(egg, 270.0, 0.5), 5.0, -20.0, 20.0, 0.0, -1.0, 0.0, 0.05, 2.0)
+}
+
+@ tj_place () v {
+  $ sinks [4]f64 = [0.3, 1.0, 2.5, 6.0]
+  * i 0 4 {
+    $ want f64 = sinks[i]
+    ; a peg turned to lie on the side of a box, at the back
+    $~ k %Kiln = tj_new()
+    $ box s64 = k.part("box", mesh_box(40.0, 40.0, 40.0), 0)
+    $ peg s64 = k.part("peg", mesh_cylinder(8.0, 30.0, 48), 0)
+    k.place(k.bottom(peg, 0.0, 0.0), k.side(box, 90.0, 0.5), want)
+    tj_near("peg on a box, depth", tj_depth(&k, box, peg), want, 0.08)
+    tj_near("peg on a box, how far out", mesh_bounds(&k.parts.p[peg].m).y1, 50.0 - want, 0.001)
+    tj_spot("peg on a box, its end", k.side(peg, 90.0, 0.5), 0.0, 50.0 - want, 20.0, 0.0, 1.0, 0.0, 0.001, 0.1)
+    ; a ball on a ball, joined by their sides: the middles are 20 + 10 - want apart
+    $~ k2 %Kiln = tj_new()
+    $ big s64 = k2.part("big", mesh_sphere(20.0, 96, 48), 0)
+    $ small s64 = k2.part("small", mesh_sphere(10.0, 96, 48), 0)
+    k2.place(k2.side(small, 0.0, 0.5), k2.side(big, 0.0, 0.5), want)
+    tj_near("ball on a ball, depth", tj_depth(&k2, big, small), want, 0.1)
+    tj_near("ball on a ball, middle", mesh_bounds(&k2.parts.p[small].m).x1, 40.0 - want, 0.02)
+    ; a cap turned upside down under a solid slab
+    $~ k3 %Kiln = tj_new()
+    $ s *%Sdf = &k3.s
+    $ slab s64 = k3.solid("slab", s.sdf_move(s.sdf_box(60.0, 60.0, 20.0), 0.0, 0.0, 50.0), 0, 1.0, 0)
+    $ cap s64 = k3.part("cap", mesh_cone(10.0, 4.0, 12.0, 48), 0)
+    k3.place(k3.bottom(cap, 0.0, 0.0), k3.bottom(slab, 10.0, 0.0), want)
+    tj_near("cap under a solid, depth", tj_depth(&k3, slab, cap), want, 0.1)
+    tj_near("cap under a solid, height", mesh_bounds(&k3.parts.p[cap].m).z0, (50.0 + want) - 12.0, 0.05)
+  }
+  ; a bracket joined by its side stays upright and turns to the wall's direction
+  $~ k %Kiln = tj_new()
+  $ can s64 = k.part("can", mesh_cylinder(25.0, 60.0, 72), 0)
+  $ tab s64 = k.part("tab", mesh_box(10.0, 4.0, 20.0), 0)
+  k.place(k.side(tab, 0.0, 0.5), k.side(can, 90.0, 0.5), 1.0)
+  $ b %Bbox = mesh_bounds(&k.parts.p[tab].m)
+  tj_near("bracket stays upright", b.z1 - b.z0, 20.0, 0.1)
+  tj_near("bracket is turned", b.x1 - b.x0, 4.0, 0.25)
+  tj_near("bracket reaches out", b.y1, 34.0, 0.1)
+}
+
+@ tj_bars () v {
+  $ sinks [3]f64 = [0.5, 1.0, 3.0]
+  * i 0 3 {
+    $ want f64 = sinks[i]
+    ; a rail between two posts 100 mm apart
+    $~ k %Kiln = tj_new()
+    $~ m %Mesh = mesh_box(20.0, 20.0, 80.0)
+    $ left s64 = k.part("left", mesh_copy(&m), 0)
+    mesh_move(&m, 100.0, 0.0, 0.0)
+    $ right s64 = k.part("right", m, 0)
+    $ rail s64 = k.bar("rail", k.side(left, 0.0, 0.25), k.side(right, 180.0, 0.25), 4.0, 0.0, want, 0)
+    $ b %Bbox = mesh_bounds(&k.parts.p[rail].m)
+    tj_near("rail starts", b.x0, 10.0 - want, 0.001)
+    tj_near("rail ends", b.x1, 90.0 + want, 0.001)
+    tj_near("rail, depth at the left", tj_depth(&k, left, rail), want, 0.08)
+    tj_near("rail, depth at the right", tj_depth(&k, right, rail), want, 0.08)
+    ; a slanted one: its ends are cut parallel to the posts, so the depth is still what was asked
+    $ slant s64 = k.bar("slant", k.side(left, 0.0, 0.3), k.side(right, 180.0, 0.8), 4.0, 0.0, want, 0)
+    tj_near("slanted rail, depth", tj_depth(&k, left, slant), want, 0.08)
+    ; a handle on the side of a box: its middle line goes out by 25, and its radius is 4
+    $ grip s64 = k.bar("grip", k.side(right, 0.0, 0.9), k.side(right, 0.0, 0.2), 4.0, 25.0, want, 0)
+    tj_near("handle, how far out", mesh_bounds(&k.parts.p[grip].m).x1, 110.0 + 29.0, 0.05)
+    tj_near("handle, depth", tj_depth(&k, right, grip), want, 0.08)
+    tj_say("handle is closed", mesh_check(&k.parts.p[grip].m).watertight && (mesh_check(&k.parts.p[grip].m).volume > 0.0))
+  }
+}
+
+; the first color is told by height: the lowest 10 mm of the part as it was added
+@ tj_band (x f64, y f64, z f64) s64 {
+  ? z < 10.0 {
+    ^ 0x000000
+  }
+  ^ 0xFFFFFF
+}
+
+@ tj_copies () v {
+  $~ k %Kiln = tj_new()
+  $~ m %Mesh = mesh_box(60.0, 60.0, 10.0)
+  mesh_move(&m, 7.0, 3.0, 0.0)
+  $ seat s64 = k.part("seat", m, 0)
+  $ leg s64 = k.part("leg", mesh_cone(3.0, 6.0, 50.0, 24), 0)
+  k.crease(leg, 50.0)
+  k.tint(leg, @tj_band)
+  k.place(k.top(leg, 0.0, 0.0), k.bottom(seat, 20.0, 20.0), 1.0)
+  $ first s64 = k.around(leg, seat, 4)
+  tj_say("four legs", (k.parts.n == 5) && (first == 2))
+  $ x [4]f64 = [27.0, -13.0, -13.0, 27.0]
+  $ y [4]f64 = [23.0, 23.0, -17.0, -17.0]
+  * i 0 4 {
+    $ p *%Part = &k.parts.p[1 + i]
+    $ b %Bbox = mesh_bounds(&p.m)
+    tj_near("leg, x", (b.x0 + b.x1) / 2.0, x[i], 0.001)
+    tj_near("leg, y", (b.y0 + b.y1) / 2.0, y[i], 0.001)
+    tj_near("leg, depth", tj_depth(&k, seat, 1 + i), 1.0, 0.08)
+    tj_say("leg keeps its crease and tint", (p.crease == 50.0) && p.has_tint)
+    ; the cone's own bottom hangs at z = 1 - 50, and the tint still knows it as z = 0
+    $ own *f32 = kiln_own(p)
+    $~ same b = 1
+    * v 0 p.m.nv {
+      same = same && (fabs(f64(own[(v * 3) + 2]) - (f64(p.m.v[(v * 3) + 2]) + 49.0)) < 0.001)
+    }
+    tj_say("leg's tint goes by where it was added", same)
+  }
+  ; enough copies to make the list of parts grow: peg i stands 15 * i degrees round, 20 mm from the middle
+  $ peg s64 = k.part("peg", mesh_box(1.0, 1.0, 5.0), 0)
+  k.place(k.bottom(peg, 0.0, 0.0), k.top(seat, 20.0, 0.0), 1.0)
+  $ pegs s64 = k.around(peg, seat, 24)
+  $~ off f64 = 0.0
+  * i 1 24 {
+    $ b %Bbox = mesh_bounds(&k.parts.p[(pegs + i) - 1].m)
+    $ t f64 = (f64(i) * M_PI) / 12.0
+    off = fmax(off, hypot(((b.x0 + b.x1) / 2.0) - (7.0 + (20.0 * cos(t))), ((b.y0 + b.y1) / 2.0) - (3.0 + (20.0 * sin(t)))))
+  }
+  tj_near("24 pegs, farthest from its place", off, 0.0, 0.001)
+  ; across the middle of the seat, x = 7
+  $ ear s64 = k.part("ear", mesh_box(4.0, 6.0, 8.0), 0)
+  k.place(k.bottom(ear, 0.0, 0.0), k.top(seat, 20.0, 5.0), 1.0)
+  $ other s64 = k.mirror(ear, seat)
+  $ b %Bbox = mesh_bounds(&k.parts.p[other].m)
+  tj_near("mirrored ear, left", b.x0, -15.0, 0.001)
+  tj_near("mirrored ear, front", b.y0, 5.0, 0.001)
+  tj_say("mirrored ear is not inside out", mesh_check(&k.parts.p[other].m).volume > 0.0)
+}
+
+@! () s64 {
+  tj_spots()
+  tj_place()
+  tj_bars()
+  tj_copies()
+  ? tj_bad > 0 {
+    \print("{} checks failed\n", tj_bad)
+    ^ 1
+  }
+  \print("all join checks passed\n")
+  ^ 0
+}

@@ -46,6 +46,7 @@ If VIBE is somewhere else, set `KILN_VIBEC` to the full path of its `vibec` file
 | [mug.vibe](examples/mug.vibe) | a cup and handle melted into one shape, with a dripping two-color glaze |
 | [lantern.vibe](examples/lantern.vibe) | spun brass parts, bent wire, and a candle flame that gives light |
 | [dragon.vibe](examples/dragon.vibe) | a toy creature blended from simple round shapes |
+| [stool.vibe](examples/stool.vibe) | legs and rails placed by where they join |
 
 ![The picture sheet for the lantern example](docs/lantern-sheet.png)
 
@@ -76,6 +77,8 @@ Then run `./kiln build block.vibe`.
 - `k.part` gives a shape a name and a paint, and adds it to the model.
 
 Sizes are in millimeters, and up is +Z. [GUIDE.md](GUIDE.md) lists the shapes and paints on one page.
+
+You don't have to work out where parts meet. `k.place(k.bottom(knob, 0.0, 0.0), k.side(cup, 0.0, 0.5), SINK)` puts a knob on the side of a cup, halfway up, and sinks it 1 mm into the surface. Other calls make a handle between two spots, repeat a part round a circle and mirror it. See [Joining parts](GUIDE.md#joining-parts).
 
 ## Using an AI chat
 

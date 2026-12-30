@@ -8,7 +8,8 @@
 ;                                        mesh a node of k.s with cells of `cell` mm, bring it down to about
 ;                                        `tris` triangles (0 keeps them all), and add it
 ;   k.crease(part, deg)                  edges that turn more than deg stay sharp (35 unless you say)
-;   k.tint(part, @f)                     color by place: f(x, y, z) in mm returns 0xRRGGBB
+;   k.tint(part, @f)                     color by place: f(x, y, z) in mm returns 0xRRGGBB. x, y, z are where
+;                                        the point was when the part was added, so the color moves with it
 ;   rgb_mix(a, b, t)                     a color t of the way from a to b
 ;   noise3(x, y, z, seed)                smooth noise from -1 to 1, one bump per unit
 
@@ -19,7 +20,7 @@
 <<"simplify.vibe"
 
 %Paint { r f32, g f32, b f32, rough f32, metal f32, glow f32 }
-%Part { name %Str, m %Mesh, paint s64, crease f64, tint @(f64, f64, f64) s64, has_tint b }
+%Part { name %Str, m %Mesh, paint s64, crease f64, tint @(f64, f64, f64) s64, has_tint b, own *f32, moves s64 }
 %Kiln { paints %Vec<%Paint>, parts %Vec<%Part>, s %Sdf }
 
 @ kiln_new () %Kiln {
@@ -86,7 +87,7 @@
       kiln_stop(\fmt("part \"{}\" has a point that is not a sensible number (bigger than 10 km, or a bad sum)", name))
     }
   }
-  $ p %Part = %Part{ name: name, m: m, paint: pt, crease: 35.0, tint: @kiln_no_tint, has_tint: 0 }
+  $ p %Part = %Part{ name: name, m: m, paint: pt, crease: 35.0, tint: @kiln_no_tint, has_tint: 0, own: *f32(0), moves: 0 }
   vpush(&k.parts, p)
   ^ (k.parts.n - 1)
 }
@@ -137,6 +138,14 @@
 
 @ noise3 (x f64, y f64, z f64, seed s64) f64 {
   ^ sdf_vnoise(x, y, z, seed)
+}
+
+; the points a part's tint goes by: where they were when it was added (own, once it has moved)
+@ kiln_own (p *%Part) *f32 {
+  ? p.own != *f32(0) {
+    ^ p.own
+  }
+  ^ p.m.v
 }
 
 ; the linear color of part p at a point, into c[0..2]

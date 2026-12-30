@@ -62,6 +62,43 @@ Build a tree of shapes from `$ s *%Sdf = &k.s`, then turn it into a part. Each c
 - Change: `s.sdf_move(a, x, y, z)`, `s.sdf_rotate_x(a, deg)`, `_y`, `_z`, `s.sdf_scale(a, k)`, `s.sdf_hollow(a, wall)`, `s.sdf_mirror_x(a)` (keeps the +X half and mirrors it), `s.sdf_noise(a, height, size, seed)` (bumps).
 - Finish: `k.solid("body", node, paint, cell, tris)`. `cell` is the detail in mm: about 1/100 of the model's size is a good start. `tris` is roughly how many triangles to keep, such as 6000; 0 keeps them all. Halving `cell` makes about four times as many triangles, and half a million of them is a 15 MB file, so give small parts a small cell and big plain parts a larger one.
 
+## Joining parts
+
+You can place a part by where it joins another one, instead of working out its numbers. Take a spot on each part, then put the spots together:
+
+```text
+<<"kiln.vibe"
+
+; a cup with a handle, and four brass studs round it
+@ model (k *%Kiln) v {
+  $ clay s64 = k.paint(0xB5532F, 0.45)
+  $ brass s64 = k.metal(0xC9A24B, 0.3)
+  $ rz [14]f32 = [0.0, 0.0,  30.0, 0.0,  38.0, 8.0,  40.0, 70.0,  36.0, 70.0,  34.0, 10.0,  0.0, 6.0]
+  $ cup s64 = k.part("cup", mesh_lathe(&rz[0], 7, 64), clay)
+  k.bar("handle", k.side(cup, 0.0, 0.85), k.side(cup, 0.0, 0.25), 4.5, 26.0, SINK, clay)
+  $ stud s64 = k.part("stud", mesh_cone(5.0, 3.0, 4.0, 32), brass)
+  k.place(k.bottom(stud, 0.0, 0.0), k.side(cup, 45.0, 0.5), SINK)
+  k.around(stud, cup, 4)
+}
+```
+
+| Call | What it does |
+|---|---|
+| `k.side(part, deg, up)` | a spot on the side. `deg` goes round: 0 right, 90 back, 180 left, 270 front. `up` is 0.0 at the bottom and 1.0 at the top |
+| `k.top(part, x, y)`, `k.bottom(part, x, y)` | the first surface seen from straight above or below, x and y mm from the part's middle |
+| `k.place(a, c, sink)` | moves the part that spot a is on, so that a is `sink` mm under the surface at spot c. It also turns the part, so that the two surfaces face each other |
+| `k.bar("name", a, c, r, bow, sink, paint)` | a round bar of radius r between two spots, sunk into both. `bow` is how far its middle bends outward, 0.0 for straight. Returns the bar's part number |
+| `k.around(part, hub, n)` | makes copies until there are n, evenly round the middle of the part `hub`. Returns the first copy's number; the others follow it |
+| `k.mirror(part, hub)` | a mirrored copy on the other side, left to right, of the middle of `hub`. Returns its number |
+
+- Spots are on the real surface, not on a box round the part. The numbers in these calls are `f64`, except part numbers and n. `SINK` is 1 mm.
+- Move the first part with `mesh_move` before you add it. Join the rest to it.
+- Place a part before you copy it. Once a part has moved, take new spots on it.
+- `k.top` of an open cup is the floor inside. Use an x offset to reach the rim. On a leaning part, `k.top` and `k.bottom` look at the middle of the space it takes up and can miss its end, so take those spots before you tilt it.
+- On a round side, a flat end needs to sink deeper to hide its edge: about r * r / (2 * R) mm, for an end of radius r on a side of radius R.
+- Tint and crease stay with the part. A tint gets x, y, z from where the part was when you added it, so its pattern moves and turns with the part, and every copy gets the same one. A straight bar has points only at its ends, so a tint won't show along it.
+- If a spot can't be found, the build stops and names the part. A `warning` about the end of a part means that it sticks out, or goes through a thin wall.
+
 ## Paint
 
 - `k.paint(0xRRGGBB, rough)`: glaze 0.15, plastic 0.4, wood 0.6, stone and cloth 0.9. `k.metal(0xRRGGBB, rough)`: polished 0.15, worn 0.5. `k.glow(0xRRGGBB, strength)`: lights, strength 2 to 8.

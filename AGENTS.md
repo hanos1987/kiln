@@ -32,6 +32,7 @@ You should see `closed     3 of 3 parts` and three new files: `out/mug.glb` (the
 
 1. **Read [GUIDE.md](GUIDE.md) first.** VIBE isn't like other languages: there's no operator precedence and number types never mix. Then read the example closest to your task.
 2. Write the program in a folder of its own, for example `mkdir -p my-models`, then `my-models/stool.vibe`.
+   To put a handle on a cup or legs under a seat, use the calls in [Joining parts](GUIDE.md#joining-parts) instead of working out where things meet.
 3. Build it: `./kiln build my-models/stool.vibe`. If it doesn't compile, each error gives the file, line and column. Fix those and build again.
 4. **Open `out/stool-sheet.png` and look at it.** It shows the model from the front, the side, the back and the top, plus one large view. Add `--large` for one big picture, `out/stool.png`.
 5. Write down what's wrong, fix it, and build again. Go through these every time:

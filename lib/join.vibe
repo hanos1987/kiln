@@ -1,0 +1,329 @@
+; join.vibe: places parts by where they join, instead of by numbers.
+;
+;   k.side(part, deg, up) %Spot      a spot on the part's side. deg: 0 right, 90 back, 180 left, 270 front;
+;                                    up: 0 at the bottom to 1 at the top
+;   k.top(part, x, y) %Spot          the first surface seen from above, x and y mm from the part's middle
+;   k.bottom(part, x, y) %Spot       the same, seen from below
+;   k.place(a, c, sink)              turn and move a's part so that spot a faces spot c, sink mm under c's surface
+;   k.bar("name", a, c, r, bow, sink, paint) s64    a round bar between two spots, its middle bowed out by bow mm
+;   k.around(part, hub, n) s64       n of the part in all, evenly round the middle of part hub. Returns the
+;                                    number of the first copy; the others follow it
+;   k.mirror(part, hub) s64          a mirrored copy, left to right across the middle of part hub
+;
+; Spot s is at s.p.x, s.p.y, s.p.z, and s.n is the way the surface faces there. SINK is 1 mm.
+; A join that can't be made stops the program and names the part.
+
+<<"heap.vibe"
+<<"math.vibe"
+<<"mesh.vibe"
+<<"shapes.vibe"
+<<"model.vibe"
+
+$$ SINK f64 = 1.0
+
+%JnV { x f64, y f64, z f64 }
+%Spot { part s64, moves s64, p %JnV, n %JnV }
+%JnHit { t f64, tri s64, u f64, v f64, n %JnV }     ; tri is -1 for a miss, n is square to the triangle
+
+@ jn_v (x f64, y f64, z f64) %JnV {
+  ^ %JnV{ x: x, y: y, z: z }
+}
+
+; a + (c * t)
+@ jn_add (a %JnV, c %JnV, t f64) %JnV {
+  ^ jn_v(a.x + (c.x * t), a.y + (c.y * t), a.z + (c.z * t))
+}
+
+@ jn_dot (a %JnV, c %JnV) f64 {
+  ^ ((a.x * c.x) + (a.y * c.y) + (a.z * c.z))
+}
+
+@ jn_cross (a %JnV, c %JnV) %JnV {
+  ^ jn_v((a.y * c.z) - (a.z * c.y), (a.z * c.x) - (a.x * c.z), (a.x * c.y) - (a.y * c.x))
+}
+
+@ jn_unit (a %JnV) %JnV {
+  ^ jn_add(jn_v(0.0, 0.0, 0.0), a, 1.0 / fmax(sqrt(jn_dot(a, a)), 1.0e-30))
+}
+
+; point i of a list of x, y, z numbers
+@ jn_get (v *f32, i s64) %JnV {
+  ^ jn_v(f64(v[i * 3]), f64(v[(i * 3) + 1]), f64(v[(i * 3) + 2]))
+}
+
+@ jn_put (v *f32, i s64, a %JnV) v {
+  v[i * 3] = f32(a.x)
+  v[(i * 3) + 1] = f32(a.y)
+  v[(i * 3) + 2] = f32(a.z)
+}
+
+; the part, once it is sure that a spot can be found on it
+@ jn_part (k *%Kiln, i s64, call %Str) *%Part {
+  ? (i < 0) || (i >= k.parts.n) {
+    kiln_stop(\fmt("k.{}: there is no part number {}. Use the number that k.part or k.solid returned", call, i))
+  }
+  $ p *%Part = &k.parts.p[i]
+  $ c %MeshCheck = mesh_check(&p.m)
+  ? (c.boundary > 0) || (c.flipped > 0) || (c.volume <= 0.0) {
+    kiln_stop(\fmt("k.{}: part \"{}\" is open or inside out, so it has no clear outside. Close its mesh first", call, p.name))
+  }
+  ^ p
+}
+
+; the first triangle that the ray from o along the unit vector d meets
+@ jn_ray (m *%Mesh, o %JnV, d %JnV) %JnHit {
+  $~ hit %JnHit = %JnHit{ t: 1.0e18, tri: -1, u: 0.0, v: 0.0, n: d }
+  * i 0 m.nt {
+    $ a %JnV = jn_get(m.v, s64(m.t[i * 3]))
+    $ e %JnV = jn_add(jn_get(m.v, s64(m.t[(i * 3) + 1])), a, -1.0)
+    $ f %JnV = jn_add(jn_get(m.v, s64(m.t[(i * 3) + 2])), a, -1.0)
+    $ h %JnV = jn_cross(d, f)
+    $ det f64 = jn_dot(e, h)
+    ? (det * det) <= (1.0e-18 * jn_dot(e, e) * jn_dot(f, f)) {
+      *>
+    }
+    $ s %JnV = jn_add(o, a, -1.0)
+    $ u f64 = jn_dot(s, h) / det
+    $ q %JnV = jn_cross(s, e)
+    $ v f64 = jn_dot(d, q) / det
+    $ t f64 = jn_dot(f, q) / det
+    ? (u >= -1.0e-9) && (v >= -1.0e-9) && ((u + v) <= 1.000000001) && (t >= -0.0001) && (t < hit.t) {
+      hit = %JnHit{ t: t, tri: i, u: u, v: v, n: jn_cross(e, f) }
+    }
+  }
+  ^ hit
+}
+
+; the spot where a ray from outside lands; stops with the message when it lands nowhere within reach
+@ jn_land (k *%Kiln, i s64, o %JnV, d %JnV, reach f64, miss %Str) %Spot {
+  $ p *%Part = &k.parts.p[i]
+  $ hit %JnHit = jn_ray(&p.m, o, d)
+  ? hit.t > reach {
+    kiln_stop(miss)
+  }
+  ; the shading's own normals, so a round side counts as round. A point such as a cone's tip faces the
+  ; way its sides do together
+  $~ crease f64 = p.crease
+  ? fmax(1.0 - (hit.u + hit.v), fmax(hit.u, hit.v)) > 0.99999 {
+    crease = 180.0
+  }
+  $~ ns %Vec<f32> = mesh_normals(&p.m, crease)
+  $ c s64 = hit.tri * 3
+  $ a %JnV = jn_get(ns.p, c)
+  $ n %JnV = jn_add(jn_add(a, jn_add(jn_get(ns.p, c + 1), a, -1.0), hit.u), jn_add(jn_get(ns.p, c + 2), a, -1.0), hit.v)
+  vfree(&ns)
+  ^ %Spot{ part: i, moves: p.moves, p: jn_add(o, d, hit.t), n: jn_unit(n) }
+}
+
+@ side (k *%Kiln, part s64, deg f64, up f64) %Spot {
+  $ p *%Part = jn_part(k, part, "side")
+  ? !((up >= 0.0) && (up <= 1.0)) {
+    kiln_stop(\fmt("k.side: the height on part \"{}\" goes from 0 (its bottom) to 1 (its top), not {.2}", p.name, up))
+  }
+  $ b %Bbox = mesh_bounds(&p.m)
+  ; a hair inside both ends, so that 0 and 1 still cut the part
+  $ z f64 = b.z0 + ((b.z1 - b.z0) * (0.00001 + (0.99998 * up)))
+  ; aim at the middle of the part at this height, so that leaning parts work
+  $~ ring %Mesh = mesh_new()
+  * i 0 (p.m.nt * 3) {
+    $ a %JnV = jn_get(p.m.v, s64(p.m.t[i]))
+    $ c %JnV = jn_get(p.m.v, s64(p.m.t[((i / 3) * 3) + ((i + 1) % 3)]))
+    ? (a.z > z) != (c.z > z) {
+      $ q %JnV = jn_add(a, jn_add(c, a, -1.0), (z - a.z) / (c.z - a.z))
+      mesh_addv(&ring, f32(q.x), f32(q.y), f32(q.z))
+    }
+  }
+  $ w %Bbox = mesh_bounds(&ring)
+  mesh_free(&ring)
+  $ t f64 = (deg * M_PI) / 180.0
+  $ far f64 = ((b.x1 - b.x0) + (b.y1 - b.y0)) + 1.0
+  $ in %JnV = jn_v(-cos(t), -sin(t), 0.0)
+  $ miss %Str = \fmt("k.side: part \"{}\" has no surface at {.1} degrees and height {.2}. Try another angle or height", p.name, deg, up)
+  ^ jn_land(k, part, jn_add(jn_v((w.x0 + w.x1) / 2.0, (w.y0 + w.y1) / 2.0, z), in, -far), in, far + 0.0001, miss)
+}
+
+; look straight down (way -1) or up (way 1)
+@ jn_look (k *%Kiln, part s64, x f64, y f64, way f64, call %Str) %Spot {
+  $ p *%Part = jn_part(k, part, call)
+  $ b %Bbox = mesh_bounds(&p.m)
+  $ o %JnV = jn_v(((b.x0 + b.x1) / 2.0) + x, ((b.y0 + b.y1) / 2.0) + y, ((b.z0 + b.z1) / 2.0) - (way * (b.z1 - b.z0)))
+  $ miss %Str = \fmt("k.{}: part \"{}\" has no surface {.1} mm right and {.1} mm back of its middle. It is {.1} wide and {.1} deep", call, p.name, x, y, b.x1 - b.x0, b.y1 - b.y0)
+  ^ jn_land(k, part, o, jn_v(0.0, 0.0, way), 1.0e17, miss)
+}
+
+@ top (k *%Kiln, part s64, x f64, y f64) %Spot {
+  ^ jn_look(k, part, x, y, -1.0, "top")
+}
+
+@ bottom (k *%Kiln, part s64, x f64, y f64) %Spot {
+  ^ jn_look(k, part, x, y, 1.0, "bottom")
+}
+
+; the part a spot is on. Stops when the part has moved since the spot was taken
+@ jn_ready (k *%Kiln, s *%Spot, call %Str) *%Part {
+  $ p *%Part = kiln_part_at(k, s.part)
+  ? s.moves != p.moves {
+    kiln_stop(\fmt("k.{}: part \"{}\" has moved since this spot on it was taken. Take the spot again", call, p.name))
+  }
+  ^ p
+}
+
+; warn when q, a point of part `name` that was sunk at spot s, is not under the surface there
+@ jn_buried (k *%Kiln, name %Str, s *%Spot, q %JnV) b {
+  $ p *%Part = &k.parts.p[s.part]
+  $ up %JnHit = jn_ray(&p.m, q, s.n)
+  ? (up.tri >= 0) && (jn_dot(up.n, s.n) > 0.0) {
+    ^ 1
+  }
+  \print("  warning: the end of \"{}\" is not inside \"{}\": sunk too little for its width, or through a thin wall\n", name, p.name)
+  ^ 0
+}
+
+; keep the points where they were when the part was added: its tint goes by them
+@ jn_keep (p *%Part) v {
+  ? p.own == *f32(0) {
+    p.own = mesh_copy(&p.m).v
+  }
+}
+
+; turn a mesh about the origin so that the direction from ends up along to
+@ jn_swing (m *%Mesh, from %JnV, to %JnV) v {
+  $~ f %JnV = from
+  ? jn_dot(f, to) < -0.9 {
+    ; nearly opposite: half a turn first, about the upright or, for up and down, from side to side
+    ? fabs(f.z) > 0.7 {
+      mesh_scale(m, -1.0, 1.0, -1.0)
+      f = jn_v(-f.x, f.y, -f.z)
+    } : {
+      mesh_scale(m, -1.0, -1.0, 1.0)
+      f = jn_v(-f.x, -f.y, f.z)
+    }
+  }
+  $ e f64 = jn_dot(f, to)
+  $ x %JnV = jn_cross(f, to)
+  * i 0 m.nv {
+    $ a %JnV = jn_get(m.v, i)
+    jn_put(m.v, i, jn_add(jn_add(jn_cross(x, a), a, e), x, jn_dot(x, a) / (1.0 + e)))
+  }
+}
+
+@ place (k *%Kiln, a %Spot, c %Spot, sink f64) v {
+  $ p *%Part = jn_ready(k, &a, "place")
+  jn_ready(k, &c, "place")
+  ? a.part == c.part {
+    kiln_stop(\fmt("k.place: both spots are on part \"{}\". The second must be on another part", p.name))
+  }
+  jn_keep(p)
+  ; the spot and the way it faces go along as two more points of the mesh
+  $ m *%Mesh = &p.m
+  $ n s64 = m.nv
+  mesh_addv(m, f32(a.p.x), f32(a.p.y), f32(a.p.z))
+  mesh_addv(m, f32(a.n.x), f32(a.n.y), f32(a.n.z))
+  $ to %JnV = jn_v(-c.n.x, -c.n.y, -c.n.z)
+  ; a part joined by its side turns about the upright first, so it stays upright
+  ? (hypot(a.n.x, a.n.y) > 0.1) && (hypot(to.x, to.y) > 0.1) {
+    jn_swing(m, jn_unit(jn_v(a.n.x, a.n.y, 0.0)), jn_unit(jn_v(to.x, to.y, 0.0)))
+  }
+  jn_swing(m, jn_unit(jn_get(m.v, n + 1)), to)
+  $ goal %JnV = jn_add(c.p, to, sink)
+  $ by %JnV = jn_add(goal, jn_get(m.v, n), -1.0)
+  m.nv = n
+  mesh_move(m, f32(by.x), f32(by.y), f32(by.z))
+  p.moves += 1
+  jn_buried(k, p.name, &c, goal)
+}
+
+@ bar (k *%Kiln, name %Str, a %Spot, c %Spot, r f64, bow f64, sink f64, pt s64) s64 {
+  $ d %JnV = jn_add(c.p, a.p, -1.0)
+  $ h %JnV = jn_unit(d)
+  jn_ready(k, &a, "bar")
+  jn_ready(k, &c, "bar")
+  ? !(r > 0.0) || (jn_dot(d, d) < 1.0e-6) {
+    kiln_stop(\fmt("k.bar: \"{}\" needs a radius above 0 mm and two different spots", name))
+  }
+  ; out: the way both spots face, square to the bar. Up when they face each other
+  $~ out %JnV = jn_add(a.n, c.n, 1.0)
+  out = jn_add(out, h, 0.0 - jn_dot(out, h))
+  ? jn_dot(out, out) < 0.01 {
+    out = jn_add(jn_v(0.0, -0.001, 1.0), h, (0.001 * h.y) - h.z)
+  }
+  ; a curve from spot to spot, pulled toward q1 and q2. Its middle goes out by 3/4 of what they do
+  $~ n s64 = 1
+  $~ q1 %JnV = c.p
+  $~ q2 %JnV = a.p
+  ? bow != 0.0 {
+    n = 20
+    q1 = jn_add(jn_add(a.p, d, jn_dot(a.n, h) / 3.0), jn_unit(out), bow / 0.75)
+    q2 = jn_add(jn_add(c.p, d, jn_dot(c.n, h) / 3.0), jn_unit(out), bow / 0.75)
+  }
+  ; both ends go on under the surface
+  $ from [2]%Spot = [a, c]
+  $~ way [2]%JnV = [jn_unit(jn_add(q1, a.p, -1.0)), jn_unit(jn_add(q2, c.p, -1.0))]
+  $~ pts [63]f32
+  $~ rad [21]f32
+  * i 0 (n + 1) {
+    $ t f64 = f64(i) / f64(n)
+    $ s f64 = 1.0 - t
+    $~ q %JnV = jn_add(jn_add(jn_add(jn_add(jn_v(0.0, 0.0, 0.0), a.p, s * s * s), q1, 3.0 * s * s * t), q2, 3.0 * s * t * t), c.p, t * t * t)
+    ? (i == 0) || (i == n) {
+      $ e s64 = i / n
+      $ f f64 = jn_dot(way[e], from[e].n)
+      ? f < 0.2 {
+        kiln_stop(\fmt("k.bar: \"{}\" can't leave \"{}\" that way. Use a spot that faces the other end, or a larger bow", name, k.parts.p[from[e].part].name))
+      }
+      q = jn_add(q, way[e], 0.0 - (sink / f))
+    }
+    jn_put(&pts[0], i, q)
+    rad[i] = f32(r)
+  }
+  $~ m %Mesh = mesh_tube_flat(&pts[0], n + 1, &rad[0], 24, 0)
+  ; slide the points of each end along the bar until the cut is parallel to the surface, sink mm under it
+  * e 0 2 {
+    $~ ok b = 1
+    * j 0 24 {
+      $ i s64 = j + (e * (n * 24))
+      $~ q %JnV = jn_get(m.v, i)
+      $ s %Spot = from[e]
+      $ over f64 = jn_dot(jn_add(q, s.p, -1.0), s.n) + sink
+      q = jn_add(q, way[e], 0.0 - (over / jn_dot(way[e], s.n)))
+      jn_put(m.v, i, q)
+      ok = ok && jn_buried(k, name, &s, q)
+    }
+  }
+  ^ part(k, name, m, pt)
+}
+
+; add a copy of part i, and return the copy's number
+@ jn_copy (k *%Kiln, i s64) s64 {
+  jn_keep(kiln_part_at(k, i))
+  $~ q %Part = k.parts.p[i]
+  q.m = mesh_copy(&k.parts.p[i].m)
+  vpush(&k.parts, q)
+  ^ (k.parts.n - 1)
+}
+
+@ around (k *%Kiln, i s64, hub s64, n s64) s64 {
+  ? (n < 2) || (n > 1000) {
+    kiln_stop(\fmt("k.around: part \"{}\" can be repeated 2 to 1000 times, not {}", kiln_part_at(k, i).name, n))
+  }
+  $ b %Bbox = mesh_bounds(&kiln_part_at(k, hub).m)
+  $ x f32 = f32((b.x0 + b.x1) / 2.0)
+  $ y f32 = f32((b.y0 + b.y1) / 2.0)
+  $ first s64 = k.parts.n
+  * j 1 n {
+    $ q s64 = jn_copy(k, i)     ; on its own line: it can move the list of parts
+    $ m *%Mesh = &k.parts.p[q].m
+    mesh_move(m, -x, -y, 0.0)
+    mesh_rotate_z(m, (360.0 * f64(j)) / f64(n))
+    mesh_move(m, x, y, 0.0)
+  }
+  ^ first
+}
+
+@ mirror (k *%Kiln, i s64, hub s64) s64 {
+  $ b %Bbox = mesh_bounds(&kiln_part_at(k, hub).m)
+  $ q s64 = jn_copy(k, i)
+  mesh_mirror_x(&k.parts.p[q].m)
+  mesh_move(&k.parts.p[q].m, f32(b.x0 + b.x1), 0.0, 0.0)
+  ^ q
+}
