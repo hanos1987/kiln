@@ -120,7 +120,7 @@
   ; cut the inside last, so the handle can't poke through, then round the lip
   $ cup s64 = s.sdf_diff(outside, s.sdf_move(pot(s, 39.0, 13.0, 9.0), 0.0, 0.0, 0.1))
   $ lip s64 = s.sdf_move(s.sdf_torus(37.8, 2.3), 0.0, 0.0, 90.4)
-  $ body s64 = k.solid("glazed mug", s.sdf_smooth(cup, lip, 2.5), k.paint(0xE9DCC0, 0.16), 1.85, 90000)
+  $ body s64 = k.solid("glazed mug", s.sdf_smooth(cup, lip, 2.5), k.paint(0xE9DCC0, 0.16), 1.85, 0)
   k.crease(body, 60.0)
   k.tint(body, @glaze)
 

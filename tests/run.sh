@@ -40,6 +40,7 @@ want "crash names line"  1 "crash.vibe:"             -- "$k" build "$b/crash.vib
 want "says what joins"   0 "nothing: every piece" -- "$k" build "$b/good.vibe" --out "$work"
 want "says what floats"  0 "FLOATING: knob, nearest is block, 5.0 mm away" -- "$k" build "$b/floating.vibe" --out "$work"
 want "open mesh warned"  0 "is not closed"           -- "$k" build "$b/open.vibe" --out "$work"
+want "keeps all"         0 "8664 triangles"          -- "$k" build "$b/solid.vibe" --out "$work" --full
 
 # joins NAME EXIT_CODE TEXT LINE...: a model of a box and an open cup, and then these lines
 joins() {

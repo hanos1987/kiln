@@ -1,0 +1,6 @@
+<<"kiln.vibe"
+
+@ model (k *%Kiln) v {
+  $ s *%Sdf = &k.s
+  k.solid("box", s.sdf_box(20.0, 20.0, 20.0), k.paint(0xC8412E, 0.4), 1.0, 0)
+}

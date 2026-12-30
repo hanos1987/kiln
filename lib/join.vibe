@@ -182,6 +182,9 @@ $$ SINK f64 = 1.0
 ; keep the points where they were when the part was added: its tint goes by them
 @ jn_keep (p *%Part) v {
   ? p.own == *f32(0) {
+    ? p.has_tint {
+      kiln_thin(p)
+    }
     p.own = mesh_copy(&p.m).v
   }
 }

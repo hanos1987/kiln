@@ -45,9 +45,10 @@
   ^ ok
 }
 
-; Kiln runs this with: the output folder, the name, 1 for the large picture, and how many cores to use.
+; Kiln runs this with: the output folder, the name, 1 for the large picture, how many cores to use, and
+; 1 to keep every triangle.
 @! () s64 {
-  ? argc() < 5 {
+  ? argc() < 6 {
     \eprint("This is a Kiln model. Build it with: kiln build yourfile.vibe\n")
     ^ 2
   }
@@ -57,7 +58,11 @@
   $ big b = (arg(3) == "1")
   $ workers s64 = max(1, min(64, sint(arg(4))))
   $~ k %Kiln = kiln_new()
+  k.full = (arg(5) == "1")
   model(&k)
+  * i 0 k.parts.n {
+    kiln_thin(&k.parts.p[i])
+  }
   ? k.parts.n == 0 {
     kiln_stop("the model has no parts. Add at least one with k.part(...) or k.solid(...)")
   }

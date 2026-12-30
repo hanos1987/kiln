@@ -6,7 +6,7 @@
 ;   k.part("name", mesh, paint) s64      add a mesh. The model owns it from then on. Returns the part's number
 ;   k.solid("name", node, paint, cell, tris) s64
 ;                                        mesh a node of k.s with cells of `cell` mm, bring it down to about
-;                                        `tris` triangles (0 keeps them all), and add it
+;                                        `tris` triangles, and add it. 0: as many as it takes to look right
 ;   k.crease(part, deg)                  edges that turn more than deg stay sharp (35 unless you say)
 ;   k.tint(part, @f)                     color by place: f(x, y, z) in mm returns 0xRRGGBB. x, y, z are where
 ;                                        the point was when the part was added, so the color moves with it
@@ -20,11 +20,11 @@
 <<"simplify.vibe"
 
 %Paint { r f32, g f32, b f32, rough f32, metal f32, glow f32 }
-%Part { name %Str, m %Mesh, paint s64, crease f64, tint @(f64, f64, f64) s64, has_tint b, own *f32, moves s64 }
-%Kiln { paints %Vec<%Paint>, parts %Vec<%Part>, s %Sdf }
+%Part { name %Str, m %Mesh, paint s64, crease f64, tint @(f64, f64, f64) s64, has_tint b, own *f32, moves s64, thin b }
+%Kiln { paints %Vec<%Paint>, parts %Vec<%Part>, s %Sdf, full b }
 
 @ kiln_new () %Kiln {
-  ^ %Kiln{ paints: vnew(), parts: vnew(), s: sdf_new() }
+  ^ %Kiln{ paints: vnew(), parts: vnew(), s: sdf_new(), full: 0 }
 }
 
 ; say what is wrong with the program, and stop
@@ -87,7 +87,7 @@
       kiln_stop(\fmt("part \"{}\" has a point that is not a sensible number (bigger than 10 km, or a bad sum)", name))
     }
   }
-  $ p %Part = %Part{ name: name, m: m, paint: pt, crease: 35.0, tint: @kiln_no_tint, has_tint: 0, own: *f32(0), moves: 0 }
+  $ p %Part = %Part{ name: name, m: m, paint: pt, crease: 35.0, tint: @kiln_no_tint, has_tint: 0, own: *f32(0), moves: 0, thin: 0 }
   vpush(&k.parts, p)
   ^ (k.parts.n - 1)
 }
@@ -103,7 +103,39 @@
   ? (tris > 0) && (m.nt > tris) {
     mesh_simplify(&m, tris)
   }
-  ^ part(k, name, m, pt)
+  $ i s64 = part(k, name, m, pt)
+  k.parts.p[i].thin = (tris <= 0) && !k.full
+  ^ i
+}
+
+$$ THIN_DRIFT f64 = 10000.0   ; the surface may move by the part's longest side divided by this
+$$ THIN_COLOR f64 = 6.0       ; points join only when their colors differ by this much or less, of 255
+
+; join triangles of a solid where nobody would see it. Once for each part, and before its first move
+; when it has a tint, because a tint goes by where the points were then
+@ kiln_thin (p *%Part) v {
+  ? !p.thin || (p.has_tint && (p.own != *f32(0))) {
+    ^
+  }
+  p.thin = 0
+  $ b %Bbox = mesh_bounds(&p.m)
+  $~ o %SimpOpts = simp_opts(4)
+  o.max_qerr = fmax(b.x1 - b.x0, fmax(b.y1 - b.y0, b.z1 - b.z0)) / THIN_DRIFT
+  o.crease_deg = p.crease
+  o.fan = 28
+  ? p.has_tint {
+    o.cols = *f64(new(p.m.nv * 48))
+    o.col_tol = THIN_COLOR
+    * i 0 p.m.nv {
+      $ c s64 = p.tint(f64(p.m.v[i * 3]), f64(p.m.v[(i * 3) + 1]), f64(p.m.v[(i * 3) + 2]))
+      * j 0 6 {
+        o.cols[(i * 6) + j] = f64((c >> (16 - ((j % 3) * 8))) & 255)
+      }
+    }
+  }
+  $~ none %Vec<s32>
+  mesh_simplify_opts(&p.m, &none, o)
+  del(*u8(o.cols))
 }
 
 @ kiln_part_at (k *%Kiln, i s64) *%Part {

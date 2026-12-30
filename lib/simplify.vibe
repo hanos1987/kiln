@@ -12,7 +12,10 @@
 ;
 ; Millimeters. The report's qerr is the largest square root of the quadric error of any collapse. It
 ; grows with the number of triangles a vertex absorbs, so it is not a distance to the first surface.
-; max_qerr in the options caps it (collapses above it are refused).
+; max_qerr in the options caps it (collapses above it are refused). No face the vertex absorbed is
+; then further from it than max_qerr, measured to the plane of that face.
+; fan in the options caps the triangles round one vertex (0: no cap). cols gives each vertex a color,
+; 0 to 255, as r g b r g b: vertices join only while the colors joined so far differ by col_tol or less.
 ; The same input always gives the same output: ties break by vertex index.
 
 <<"mesh.vibe"
@@ -21,10 +24,12 @@
 
 ; weight of a crease or tag-border penalty plane, per mm squared of edge length
 $$ SIMP_PEN f64 = 1000.0
+; a color line: neighbors that differ by this many times col_tol
+$$ SIMP_LINE f64 = 3.0
 ; "no cap" for max_qerr
 $$ SIMP_NO_CAP f64 = 1.0e30
 
-%SimpOpts { target s64, max_qerr f64, crease_deg f64, keep_bounds s64 }
+%SimpOpts { target s64, max_qerr f64, crease_deg f64, keep_bounds s64, fan s64, cols *f64, col_tol f64 }
 
 %SimpReport { tris_in s64, tris_out s64, qerr f64, collapses s64, refused s64 }
 
@@ -39,6 +44,9 @@ $$ SIMP_NO_CAP f64 = 1.0e30
   max_qerr f64,
   cos_crease f64,
   keep s64,
+  fan s64,
+  cols *f64,       ; the lowest r g b and the highest r g b that each vertex stands for
+  col_tol f64,
   margin f64,
   bx0 f64, by0 f64, bz0 f64,
   bx1 f64, by1 f64, bz1 f64,
@@ -549,6 +557,12 @@ $$ SIMP_NO_CAP f64 = 1.0e30
   ? common != 2 {
     ^ 0
   }
+  ? (s.fan > 0) && ((simp_count(s, a) + simp_count(s, b)) > s.fan) {
+    ^ 0
+  }
+  ? (s.cols != *f64(0)) && (!simp_same_color(s, a, b, s.col_tol) || simp_on_line(s, a) || simp_on_line(s, b)) {
+    ^ 0
+  }
 
   ; the place: error cap, then the box
   simp_solve(s, a, b)
@@ -602,6 +616,14 @@ $$ SIMP_NO_CAP f64 = 1.0e30
     e = s.ent_nx[e]
   }
   simp_join(s, a, b)
+  ? s.cols != *f64(0) {
+    * k 0 3 {
+      $ lo s64 = (a * 6) + k
+      $ lob s64 = (b * 6) + k
+      s.cols[lo] = fmin(s.cols[lo], s.cols[lob])
+      s.cols[lo + 3] = fmax(s.cols[lo + 3], s.cols[lob + 3])
+    }
+  }
   * k 0 10 {
     s.qv[(a * 10) + k] += s.qv[(b * 10) + k]
     s.qb[(a * 10) + k] += s.qb[(b * 10) + k]
@@ -632,6 +654,43 @@ $$ SIMP_NO_CAP f64 = 1.0e30
     e = s.ent_nx[e]
   }
   ^ 1
+}
+
+; how many triangles are round vertex v
+@ simp_count (s *%Simp, v s64) s64 {
+  $~ n s64 = 0
+  $~ e s64 = s.ahead[v]
+  * e >= 0 {
+    n += 1
+    e = s.ent_nx[e]
+  }
+  ^ n
+}
+
+; do the colors that a and c stand for stay within tol of each other?
+@ simp_same_color (s *%Simp, a s64, c s64, tol f64) b {
+  * k 0 3 {
+    $ i s64 = (a * 6) + k
+    $ j s64 = (c * 6) + k
+    ? (fmax(s.cols[i + 3], s.cols[j + 3]) - fmin(s.cols[i], s.cols[j])) > tol {
+      ^ 0
+    }
+  }
+  ^ 1
+}
+
+; is a point next to v in clearly another color? Then v holds a color line in place
+@ simp_on_line (s *%Simp, v s64) b {
+  $~ e s64 = s.ahead[v]
+  * e >= 0 {
+    * k 0 3 {
+      ? !simp_same_color(s, v, s.tv[(3 * s.ent_tri[e]) + k], s.col_tol * SIMP_LINE) {
+        ^ 1
+      }
+    }
+    e = s.ent_nx[e]
+  }
+  ^ 0
 }
 
 ; ---- setup -------------------------------------------------------------------
@@ -677,6 +736,9 @@ $$ SIMP_NO_CAP f64 = 1.0e30
   s.max_qerr = o.max_qerr
   s.cos_crease = cos((o.crease_deg * M_PI) / 180.0)
   s.keep = o.keep_bounds
+  s.fan = o.fan
+  s.cols = o.cols
+  s.col_tol = o.col_tol
   s.px = simp_zf(nv)
   s.py = simp_zf(nv)
   s.pz = simp_zf(nv)
@@ -949,7 +1011,7 @@ $$ SIMP_NO_CAP f64 = 1.0e30
 ; ---- the API -----------------------------------------------------------------
 
 @ simp_opts (target s64) %SimpOpts {
-  ^ %SimpOpts{ target: target, max_qerr: SIMP_NO_CAP, crease_deg: 40.0, keep_bounds: 1 }
+  ^ %SimpOpts{ target: target, max_qerr: SIMP_NO_CAP, crease_deg: 40.0, keep_bounds: 1, fan: 0, cols: *f64(0), col_tol: 0.0 }
 }
 
 @ simp_print (r *%SimpReport) v {
