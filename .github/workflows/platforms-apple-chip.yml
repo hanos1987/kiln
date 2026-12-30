@@ -1,0 +1,93 @@
+# Kiln as a program for Apple chips, without Rosetta. Linux writes the Vibe compiler for them, then
+# each Mac builds the mug, which must come out the same as on Linux, and runs Kiln's tests.
+name: platforms-apple-chip
+on:
+  push:
+    branches: ["platforms/macos-arm64**"]
+permissions:
+  contents: read
+env:
+  VIBE_BRANCH: platforms/macos-arm64
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: kiln }
+      - name: Build the compilers, and the mug here
+        run: |
+          git clone -q --depth 1 -b "$VIBE_BRANCH" https://github.com/hanos1987/vibe
+          git -C vibe log -1 --format='vibe %h %s'
+          mkdir -p dist
+          vibe/vibec vibe/compiler/vibec.vibe --target=macos-arm64 -o dist/vibec
+          cd kiln
+          ./kiln build examples/mug.vibe
+          sha256sum out/mug.glb out/mug-sheet.png
+      - name: Kiln's tests
+        run: cd kiln && sh tests/run.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: { name: compilers, path: dist }
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: { name: mug-linux, path: kiln/out/mug*.* }
+  mac:
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: "a folder/kiln" }
+      - run: git clone -q --depth 1 -b "$VIBE_BRANCH" https://github.com/hanos1987/vibe "a folder/vibe"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: compilers, path: "a folder/vibe/bin" }
+      - name: What a person types in Terminal
+        run: |
+          chmod +x "a folder/vibe/bin/vibec"
+          cd "a folder/kiln"
+          time ./kiln build examples/mug.vibe
+          file bin/kiln | grep arm64
+          shasum -a 256 out/mug.glb out/mug-sheet.png
+          [ "$(shasum -a 256 < out/mug.glb)" = "89b7253abc9840b791127ae59616e2bfbf137ebf65c5bf9834b365f48a1f468d  -" ]
+          [ "$(shasum -a 256 < out/mug-sheet.png)" = "d154415410924de78af203186ae50fb179bf34e624771574e97b055c87a16c5d  -" ]
+      - name: Kiln's tests
+        if: always()
+        run: cd "a folder/kiln" && sh tests/run.sh
+      - name: The model stops when Kiln goes away
+        if: always()
+        run: |
+          cd "a folder/kiln"
+          cat > "$RUNNER_TEMP/gone.py" <<'EOF'
+          import os, signal, subprocess, sys, time
+          def models():
+              return subprocess.run(["pgrep", "-x", "forever"], capture_output=True, text=True).stdout.split()
+          bad = 0
+          # Ctrl-C reaches every program of the window's group, and so does closing the window. A kill
+          # reaches Kiln alone.
+          for name, sig, group in (("Ctrl-C", signal.SIGINT, 1), ("closed window", signal.SIGHUP, 1), ("killed", signal.SIGKILL, 0)):
+              p = subprocess.Popen(["./kiln", "build", "tests/bad/forever.vibe", "--time", "60"], start_new_session=True)
+              t = time.time()
+              while not models() and time.time() - t < 30:
+                  time.sleep(0.05)
+              time.sleep(0.5)
+              ran = len(models())
+              (os.killpg if group else os.kill)(p.pid, sig)
+              p.wait()
+              t = time.time()
+              while models() and time.time() - t < 5:
+                  time.sleep(0.02)
+              left = models()
+              ok = ran > 0 and not left
+              bad += not ok
+              print("%s %s: ran %d, left %d after %.2f s" % ("ok  " if ok else "FAIL", name, ran, len(left), time.time() - t))
+              for m in left:
+                  os.kill(int(m), signal.SIGKILL)
+          sys.exit(bad)
+          EOF
+          python3 "$RUNNER_TEMP/gone.py"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with: { name: "mug-${{ matrix.os }}", path: "a folder/kiln/out/mug*.*" }
