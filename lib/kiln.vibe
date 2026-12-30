@@ -9,7 +9,7 @@
 ;
 ; Build it with: kiln build block.vibe. Millimeters, +Z up, the front faces -Y.
 ; This file starts the program, calls model, checks each part, describes the model in words, and writes
-; the .glb, the pictures and the description.
+; the .glb and the pictures.
 
 <<"std.vibe"
 <<"heap.vibe"
@@ -74,18 +74,10 @@
     }
   }
   $ t1 s64 = now_ns()
-  $~ ln1 %Buf = bnew()
-  ds_len(&ln1, box.x1 - box.x0)
-  ln1.bps(" x ")
-  ds_len(&ln1, box.y1 - box.y0)
-  ln1.bps(" x ")
-  ds_len(&ln1, box.z1 - box.z0)
-  ln1.bps(" mm   ")
-  ln1.bpn(tris)
-  ln1.bps(" triangles")
-  \print("  size       {} parts   {}\n", k.parts.n, bstr(&ln1))
+  $ line %Str = \fmt("{} x {} x {} mm   {} triangles", ds_len(box.x1 - box.x0), ds_len(box.y1 - box.y0), ds_len(box.z1 - box.z0), tris)
+  \print("  size       {} parts   {}\n", k.parts.n, line)
   $~ d %Ds = ds_new(&k)
-  ps(ds_text(&d, name, 0))
+  ps(ds_text(&d))
   \print("  closed     {} of {} parts\n", sound, k.parts.n)
   ? fabs(box.z0) > 0.5 {
     \print("  note       the lowest point is at z = {.1} mm, not on the floor\n", box.z0)
@@ -94,18 +86,10 @@
   ? glb_write(&k, glb) != 0 {
     kiln_stop(\fmt("could not write {}", glb))
   }
-  $ words %Str = \fmt("{}/{}.txt", dir, name)
-  ?? write_file(words, ds_text(&d, name, 1)) {
-    |Ok(n) { }
-    |Err(code) {
-      kiln_stop(\fmt("could not write {}", words))
-    }
-  }
-  ds_free(&d)
   $~ sc %RScene = scene_new(&k)
   $~ tr %RTree = rtree_new(&sc)
   $ sheet %Str = \fmt("{}/{}-sheet.png", dir, name)
-  ? sheet_write(&sc, &tr, name, bstr(&ln1), sheet.p, workers) != 0 {
+  ? sheet_write(&sc, &tr, name, line, sheet.p, workers) != 0 {
     kiln_stop(\fmt("could not draw or write {}", sheet))
   }
   $~ hero %Str = ""
@@ -117,7 +101,7 @@
   }
   $ t2 s64 = now_ns()
   \print("  time       {.2} s to make the model, {.2} s for the files and pictures\n", f64(t1 - t0) / 1.0e9, f64(t2 - t1) / 1.0e9)
-  \print("  model      {}\n  pictures   {}\n  words      {}\n", glb, sheet, words)
+  \print("  model      {}\n  pictures   {}\n", glb, sheet)
   ? big {
     \print("  large      {}\n", hero)
   }

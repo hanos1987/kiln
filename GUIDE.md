@@ -114,7 +114,7 @@ You can place a part by where it joins another one, instead of working out its n
 
 ## Reading the description
 
-Each build prints what it made in words, so you can check a model without seeing it. `out/name.txt` has the same text with larger outlines and three slices. Everything is in millimeters.
+Each build prints what it made in words, so you can check a model without seeing it. Everything is in millimeters.
 
 - `part`: name, size (x, y, z) and place. Parts with the same name and size share a line, such as `claw x6`. `40 pieces` means one part holds 40 shapes that don't share points.
 - `meets`: what each part does to the ones near it; each pair is listed once. `overlaps by about 2.0 mm` means the deepest point of one surface is 2 mm inside the other. `touches` means less than 0.1 mm either way. `gap` is the true distance between the surfaces, listed up to 2 mm.
@@ -122,7 +122,7 @@ Each build prints what it made in words, so you can check a model without seeing
 - `separate`: several things stand on the floor and don't meet. That's right for a cup with a ball beside it, and wrong for a table with a loose leg.
 - `left-right`: how much of the surface matches when the model is mirrored at x = 0, and which parts don't. Expect under 100% for a mug with one handle.
 - `balance`: whether it stands on a flat floor or tips, which way, and by how much. It's simple geometry that takes every part as the same solid material, so a heavy base or a hollow shell you didn't model isn't counted.
-- `outline`: the front and the right side drawn in letters, one letter for each kind of part, `.` for empty. A letter means that some of the part shows there, so thin things look thicker than they are.
+- `skipped`: the model has more than 10,000 loose pieces, or more than 20,000 pairs of pieces within 2 mm of each other, so `meets`, `floating` and `balance` are left out.
 
 The description doesn't cover color, shine or how smooth a surface is.
 

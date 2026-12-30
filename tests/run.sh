@@ -39,7 +39,6 @@ want "no parts"          1 "no parts"                -- "$k" build "$b/empty.vib
 want "crash names line"  1 "crash.vibe:"             -- "$k" build "$b/crash.vibe" --out "$work"
 want "says what joins"   0 "nothing: every piece" -- "$k" build "$b/good.vibe" --out "$work"
 want "says what floats"  0 "FLOATING: knob, nearest is block, 5.0 mm away" -- "$k" build "$b/floating.vibe" --out "$work"
-want "words in a file"   0 "slice      at z"       -- cat "$work/floating.txt"
 want "open mesh warned"  0 "is not closed"           -- "$k" build "$b/open.vibe" --out "$work"
 
 # joins NAME EXIT_CODE TEXT LINE...: a model of a box and an open cup, and then these lines

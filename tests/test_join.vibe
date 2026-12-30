@@ -44,7 +44,7 @@ $~ tj_bad s64 = 0
   two.part("a", k.parts.p[a].m, 0)
   two.part("c", k.parts.p[c].m, 0)
   $~ d %Ds = ds_new(&two)
-  $ text %Str = ds_text(&d, "two", 0)
+  $ text %Str = ds_text(&d)
   $ words %Str = "a: overlaps c by about "
   $ at s64 = sfind(text, words)
   ? at < 0 {

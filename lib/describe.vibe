@@ -1,9 +1,8 @@
 ; describe.vibe: says in plain text what a model looks like, for a reader who can't see the pictures.
 ;
-;   ds_new (&k) %Ds                  measures the model: pieces, gaps, symmetry and balance
-;   ds_text (&d, name, full) %Str    the description. full adds larger outlines and three slices
-;   ds_len (&buf, x)                 writes a length for people: 0.4, 12.5, 830
-;   ds_free (&d)                     gives the memory back
+;   ds_new (&k) %Ds       measures the model: pieces, gaps, symmetry and balance
+;   ds_text (&d) %Str     the description
+;   ds_len (x) %Str       a length for people: 0.4, 12.5, 830
 ;
 ; A part can hold several separate pieces (forty beads in one mesh), so everything is measured piece
 ; by piece. A gap is the true smallest distance between two surfaces. An overlap is how far the deepest
@@ -11,1515 +10,739 @@
 ; the point leaves the piece more often than it enters it, so a hollow part is not solid.
 
 <<"std.vibe"
-<<"heap.vibe"
-<<"math.vibe"
 <<"coll.vibe"
+<<"shapes.vibe"
 <<"model.vibe"
 
 $$ DS_TOUCH f64 = 0.1       ; closer than this, or less deep, counts as touching
 $$ DS_NEAR f64 = 2.0        ; gaps up to this many mm are listed
 $$ DS_FLOOR f64 = 0.5       ; points this close to the lowest one rest on the floor
 $$ DS_FLAT f64 = 0.05       ; the same, for telling a flat bottom from a rounded one
-$$ DS_LOOSE s64 = 3000      ; a part with more pieces than this is taken as one
 $$ DS_FAR f64 = 1.0e18
-$$ DS_WIDE s64 = 110        ; longest line of the lists
+$$ DS_MOST s64 = 20000      ; with more pairs that meet than this, or half as many pieces, that check is skipped
+$$ DS_THINGS s64 = 6        ; the most separate things to balance
+$$ DS_WIDE s64 = 110        ; the longest line
 
-; tree node: its box, then for a leaf the first item and the count; for a branch the two children, the
-; second one as a negative number
-%DsNode { x0 f32, y0 f32, z0 f32, x1 f32, y1 f32, z1 f32, a s32, n s32 }
-%DsTri { v [9]f32, piece s32 }
-%DsHit { t f64, sgn s64, piece s64 }
-; flip is -1 for a piece built inside out. mx my mz: volume times the middle of its mass
-%DsPiece { part s64, root s64, first s64, nt s64, box %Bbox, closed b, flip s64, vol f64, mx f64, my f64, mz f64, area f64, body s64 }
-%DsPart { group s64, np s64, box %Bbox }
-; parts that share a name and a size are one group
-%DsGroup { label %Str, n s64, np s64, w f64, d f64, h f64, area f64, letter u8, off f64 }
-; p and q are pieces. whole: one is inside the other. twin: they fill the same space, surface on surface.
-; kind: 0 a gap, 1 touching, 2 overlapping, 3 crossing, but with no closed piece to measure in
-%DsPair { p s64, q s64, kind s64, gap f64, depth f64, whole b, twin b }
-%DsMeet { g s64, h s64, met s64, open b, whole b, twin b, lo f64, hi f64, gap f64, miss [2]s64, far [2]f64 }
-; a body is a set of pieces that all hang together
-%DsBody { floor b, z0 f64, near s64, gap f64, com b, cx f64, cy f64, cz f64, pts s64, margin f64, flat f64, ox f64, oy f64, w f64, d f64, left s64 }
-%DsPt { x f64, y f64 }
-%DsBit { bound f64, node s64, q [9]f64 }
+; a box is six numbers: its lowest corner x y z, then its highest
+%DsTri { v [9]f64, piece s64 }
+; a node of a search tree: its box, its longest side, a triangle in it and its two halves. A node of one
+; triangle has size 0 and no halves. Node 0 with triangle 0 is a single point to ask about
+%DsNode { b [6]f64, size f64, tri s64, kid [2]s64 }
+%DsHit { t f64, sgn f64, piece s64 }
+; ids: its triangles. m: volume times the middle of the mass, then the volume, below 0 for a piece built inside out
+%DsPiece { part s64, ids %Vec<s64>, root s64, closed b, m [4]f64, clump s64 }
+%DsPart { group s64, from s64, to s64, area f64, b %Bbox }
+; parts that share a name and a size are one group of n parts and np pieces; off is area with no mirror match
+%DsGroup { name %Str, label %Str, n s64, np s64, size [3]f64, area f64, off f64 }
+; pieces p and q. met: they touch or overlap. whole: one is inside the other
+%DsPair { p s64, q s64, met b, whole b, gap f64 }
+; all pairs between groups g and h. what: 0 overlaps by lo to hi, 1 touches, 2 a gap. twin: two fill the
+; same space. open: neither of two is closed
+%DsMeet { g s64, h s64, what s64, whole b, twin b, open b, lo f64, hi f64, gap f64 }
+; a clump is a set of pieces that all hang together. only: its group, or -1 when it has parts of several.
+; c is its center of mass, way the direction in degrees in which it tips first, left the open pieces in it
+%DsClump { b [6]f64, floor b, near s64, gap f64, name %Str, only s64, com b, c [3]f64, left s64, margin f64, flat f64, way f64, w f64, d f64 }
+; a spot of a surface still to look into: a tree node, or the triangle q. Nothing there is deeper than bound
+%DsSpot { bound f64, node s64, q [9]f64 }
 
 %Ds {
-  k *%Kiln, tris *%DsTri, nt s64, nodes %Vec<%DsNode>, top s64, topat s64, off s64,
-  pieces %Vec<%DsPiece>, parts %Vec<%DsPart>, groups %Vec<%DsGroup>, pairs %Vec<%DsPair>, meets %Vec<%DsMeet>, bodies %Vec<%DsBody>,
-  box %Bbox, up *s64, st *s64, hits %Vec<%DsHit>, heap %Vec<%DsBit>, loose b,
-  tol f64, same f64, mid f64, same_mid f64
+  k *%Kiln, tris %Vec<%DsTri>, nodes %Vec<%DsNode>, all s64, hits %Vec<%DsHit>, spots %Vec<%DsSpot>,
+  parts %Vec<%DsPart>, groups %Vec<%DsGroup>, pieces %Vec<%DsPiece>, pairs %Vec<%DsPair>, meets %Vec<%DsMeet>, clumps %Vec<%DsClump>,
+  b [6]f64, skip b, stand s64, tol f64, same f64, mid f64, same_mid f64
 }
 
 ; ---- small helpers ------------------------------------------------------------
 
-; true when a is not within reach of c along any axis
-@ ds_apart (a *%Bbox, c *%Bbox, reach f64) b {
-  ? ((a.x0 - c.x1) > reach) || ((c.x0 - a.x1) > reach) || ((a.y0 - c.y1) > reach) || ((c.y0 - a.y1) > reach) {
-    ^ 1
+@ ds_dot (a *f64, c *f64) f64 {
+  ^ (a[0] * c[0]) + (a[1] * c[1]) + (a[2] * c[2])
+}
+
+; a divided by c, kept from 0 to 1; 0 divided by 0 is 0
+@ ds_frac (a f64, c f64) f64 {
+  ^ fmin(fmax(a / c, 0.0), 1.0)
+}
+
+; the normal of the triangle a c e into n; returns the area
+@ ds_normal (a *f64, c *f64, e *f64, n *f64) f64 {
+  $~ u [3]f64 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+  $~ w [3]f64 = [e[0] - a[0], e[1] - a[1], e[2] - a[2]]
+  n[0] = (u[1] * w[2]) - (u[2] * w[1])
+  n[1] = (u[2] * w[0]) - (u[0] * w[2])
+  n[2] = (u[0] * w[1]) - (u[1] * w[0])
+  ^ (sqrt(ds_dot(n, n)) / 2.0)
+}
+
+; grow the box b to hold the box c
+@ ds_cover (b *f64, c *f64) v {
+  * i 0 3 {
+    b[i] = fmin(b[i], c[i])
+    b[i + 3] = fmax(b[i + 3], c[i + 3])
   }
-  ^ ((a.z0 - c.z1) > reach) || ((c.z0 - a.z1) > reach)
 }
 
-@ ds_join (a *%Bbox, c *%Bbox) %Bbox {
-  ^ %Bbox{ x0: fmin(a.x0, c.x0), y0: fmin(a.y0, c.y0), z0: fmin(a.z0, c.z0), x1: fmax(a.x1, c.x1), y1: fmax(a.y1, c.y1), z1: fmax(a.z1, c.z1) }
-}
-
-; an angle in degrees from its tangent, for t of 0 or more
-@ ds_atan (t0 f64) f64 {
-  $~ t f64 = t0
-  $~ k f64 = 180.0 / M_PI
-  * i 0 4 {
-    t = t / (1.0 + sqrt(1.0 + (t * t)))
-    k *= 2.0
+; squared distance between two boxes
+@ ds_apart (b *f64, c *f64) f64 {
+  $~ g [3]f64
+  * i 0 3 {
+    g[i] = fmax(fmax(b[i] - c[i + 3], c[i] - b[i + 3]), 0.0)
   }
-  $ s f64 = t * t
-  ^ (k * t) * (1.0 - (s * ((1.0 / 3.0) - (s * (0.2 - (s / 7.0))))))
+  ^ ds_dot(&g[0], &g[0])
 }
 
-; ---- the search tree ----------------------------------------------------------
+; ---- the search trees ---------------------------------------------------------
 
-@ ds_key (bx *f32, i s32, ax s64) f32 {
-  $ o s64 = (s64(i) * 6) + ax
-  ^ bx[o] + bx[o + 3]
-}
-
-; a tree over items lo to hi of ids, whose boxes are in bx; returns its top node
-@ ds_grow (d *%Ds, ids *s32, bx *f32, lo s64, hi s64, leaf s64) s64 {
-  $~ c0 [3]f32
-  $~ c1 [3]f32
-  $~ b0 [3]f32
-  $~ b1 [3]f32
+; a tree over the triangles ids[lo] to ids[hi - 1]; returns its top node
+@ ds_grow (d *%Ds, ids *s64, lo s64, hi s64) s64 {
+  $~ nd %DsNode
+  nd.tri = ids[(lo + hi) / 2]
+  nd.b = [DS_FAR, DS_FAR, DS_FAR, -DS_FAR, -DS_FAR, -DS_FAR]
   * i lo hi {
-    $ q *f32 = bx + (s64(ids[i]) * 6)
-    * a 0 3 {
-      $ m f32 = q[a] + q[a + 3]
-      ? (i == lo) || (q[a] < b0[a]) {
-        b0[a] = q[a]
-      }
-      ? (i == lo) || (q[a + 3] > b1[a]) {
-        b1[a] = q[a + 3]
-      }
-      ? (i == lo) || (m < c0[a]) {
-        c0[a] = m
-      }
-      ? (i == lo) || (m > c1[a]) {
-        c1[a] = m
-      }
+    $ v *f64 = &d.tris.p[ids[i]].v[0]
+    * c 0 9 {
+      $ a s64 = c % 3
+      nd.b[a] = fmin(nd.b[a], v[c])
+      nd.b[a + 3] = fmax(nd.b[a + 3], v[c])
     }
   }
   $ at s64 = d.nodes.n
-  $ n s64 = hi - lo
-  $~ nd %DsNode = %DsNode{ x0: b0[0], y0: b0[1], z0: b0[2], x1: b1[0], y1: b1[1], z1: b1[2], a: s32(lo + d.off), n: s32(n) }
-  ? leaf == 1 {
-    nd.a = ids[lo]
-  }
   vpush(&d.nodes, nd)
-  ? n <= leaf {
+  ? (hi - lo) == 1 {
     ^ at
   }
   $~ ax s64 = 0
-  * a 1 3 {
-    ? (c1[a] - c0[a]) > (c1[ax] - c0[ax]) {
+  * a 0 3 {
+    ? (nd.b[a + 3] - nd.b[a]) > nd.size {
+      nd.size = nd.b[a + 3] - nd.b[a]
       ax = a
     }
   }
-  ; move the lower half to the front
-  $ mid s64 = lo + (n / 2)
-  $~ l s64 = lo
-  $~ r s64 = hi - 1
-  * l < r {
-    $ piv f32 = ds_key(bx, ids[(l + r) / 2], ax)
-    $~ i s64 = l
-    $~ j s64 = r
-    * i <= j {
-      * ds_key(bx, ids[i], ax) < piv {
-        i += 1
-      }
-      * ds_key(bx, ids[j], ax) > piv {
-        j -= 1
-      }
-      ? i <= j {
-        $ keep s32 = ids[i]
-        ids[i] = ids[j]
-        ids[j] = keep
-        i += 1
-        j -= 1
-      }
-    }
-    ? mid <= j {
-      r = j
-    } : ? mid >= i {
-      l = i
-    } : {
-      *<
+  ; triangles in the lower half of the longest side go first
+  $~ mid s64 = lo
+  * i lo hi {
+    $ id s64 = ids[i]
+    $ v *f64 = &d.tris.p[id].v[ax]
+    ? ((v[0] + v[3] + v[6]) / 3.0) < ((nd.b[ax] + nd.b[ax + 3]) / 2.0) {
+      ids[i] = ids[mid]
+      ids[mid] = id
+      mid += 1
     }
   }
-  $ one s64 = ds_grow(d, ids, bx, lo, mid, leaf)
-  $ two s64 = ds_grow(d, ids, bx, mid, hi, leaf)
-  d.nodes.p[at].a = s32(one)
-  d.nodes.p[at].n = s32(-two)
+  ? (mid == lo) || (mid == hi) {
+    mid = (lo + hi) / 2
+  }
+  nd.kid[0] = ds_grow(d, ids, lo, mid)
+  nd.kid[1] = ds_grow(d, ids, mid, hi)
+  d.nodes.p[at] = nd
   ^ at
 }
 
-; which side of the line a to c the point (u, v) is on, as twice an area
-@ ds_side (au f64, av f64, cu f64, cv f64, u f64, v f64) f64 {
-  ^ ((au - u) * (cv - v)) - ((av - v) * (cu - u))
+; 1 when a line straight up through (x, y) leaves a solid at triangle v, -1 when it enters one, 0 when it
+; misses. z is the height. A line through a shared edge crosses exactly one of the two triangles
+@ ds_cross (v *f64, x f64, y f64, z *f64) f64 {
+  $~ s f64 = 0.0
+  $~ sum f64 = 0.0
+  $~ high f64 = 0.0
+  * i 0 3 {
+    $ a *f64 = v + (i * 3)
+    $ c *f64 = v + (((i + 1) % 3) * 3)
+    $ side f64 = ((a[0] - x) * (c[1] - y)) - ((a[1] - y) * (c[0] - x))
+    sum += side
+    high += side * v[(((i + 2) % 3) * 3) + 2]
+    ? (a[1] <= y) && (c[1] > y) && (side > 0.0) {
+      s += 1.0
+    }
+    ? (a[1] > y) && (c[1] <= y) && (side < 0.0) {
+      s -= 1.0
+    }
+  }
+  z[0] = high / sum
+  ^ s
 }
 
-; the same as a sign. A point exactly on the line is treated as moved by a hair, always the same way,
-; so a line through a shared edge crosses exactly one of the two triangles
-@ ds_sign (w f64, au f64, av f64, cu f64, cv f64) s64 {
-  $~ x f64 = w
-  ? x == 0.0 {
-    x = av - cv
+; how many more times the line up from (x, y, from) leaves the solid under a node than it enters it: not 0
+; means that the point is inside. A line from the very bottom also notes each crossing in d.hits
+@ ds_line (d *%Ds, at s64, x f64, y f64, from f64) f64 {
+  $ nd *%DsNode = d.nodes.p + at
+  ? (x < nd.b[0]) || (x > nd.b[3]) || (y < nd.b[1]) || (y > nd.b[4]) || (from > nd.b[5]) {
+    ^ 0.0
   }
-  ? x == 0.0 {
-    x = cu - au
+  ? nd.size > 0.0 {
+    ^ ds_line(d, nd.kid[0], x, y, from) + ds_line(d, nd.kid[1], x, y, from)
   }
-  ? x > 0.0 {
-    ^ 1
+  $ t *%DsTri = d.tris.p + nd.tri
+  $~ z f64 = 0.0
+  $ s f64 = ds_cross(&t.v[0], x, y, &z)
+  ? (s == 0.0) || (z < from) {
+    ^ 0.0
   }
-  ? x < 0.0 {
-    ^ -1
+  ? from == -DS_FAR {
+    vpush(&d.hits, %DsHit{ t: z, sgn: s, piece: t.piece })
   }
-  ^ 0
-}
-
-; every crossing at or beyond `from` of the line along axis ax (0 x, 1 y, 2 z) into d.hits, in no order.
-; u and v are the line's place on the next two axes. sgn is 1 where it leaves a solid, -1 where it enters.
-@ ds_line (d *%Ds, root s64, ax s64, u f64, v f64, from f64) v {
-  $ a0 s64 = (ax + 1) % 3
-  $ a1 s64 = (ax + 2) % 3
-  $ st *s64 = d.st
-  d.hits.n = 0
-  st[0] = root
-  $~ sp s64 = 1
-  * sp > 0 {
-    sp -= 1
-    $ at s64 = st[sp]
-    $ nd *%DsNode = d.nodes.p + at
-    $ lo *f32 = *f32(nd)
-    ? (u < f64(lo[a0])) || (u > f64(lo[a0 + 3])) || (v < f64(lo[a1])) || (v > f64(lo[a1 + 3])) || (from > f64(lo[ax + 3])) {
-      *>
-    }
-    $ n s64 = s64(nd.n)
-    $ first s64 = s64(nd.a)
-    ? n < 0 {
-      st[sp] = first
-      st[sp + 1] = -n
-      sp += 2
-      *>
-    }
-    ? at >= d.topat {
-      st[sp] = d.pieces.p[first].root
-      sp += 1
-      *>
-    }
-    * i first (first + n) {
-      $ q *f32 = *f32(d.tris + i)
-      $ au f64 = f64(q[a0])
-      $ av f64 = f64(q[a1])
-      $ bu f64 = f64(q[a0 + 3])
-      $ bv f64 = f64(q[a1 + 3])
-      $ cu f64 = f64(q[a0 + 6])
-      $ cv f64 = f64(q[a1 + 6])
-      $ wc f64 = ds_side(au, av, bu, bv, u, v)
-      $ wa f64 = ds_side(bu, bv, cu, cv, u, v)
-      $ s s64 = ds_sign(wc, au, av, bu, bv)
-      ? (s == 0) || (ds_sign(wa, bu, bv, cu, cv) != s) {
-        *>
-      }
-      $ wb f64 = ds_side(cu, cv, au, av, u, v)
-      $ sum f64 = (wa + wb) + wc
-      ? (ds_sign(wb, cu, cv, au, av) != s) || (sum == 0.0) {
-        *>
-      }
-      $ t f64 = (((wa * f64(q[ax])) + (wb * f64(q[ax + 3]))) + (wc * f64(q[ax + 6]))) / sum
-      ? t >= from {
-        vpush(&d.hits, %DsHit{ t: t, sgn: s, piece: s64(d.tris[i].piece) })
-      }
-    }
-  }
-}
-
-; how many times over the point is inside the piece with this top node; 0 is outside
-@ ds_wind (d *%Ds, root s64, x f64, y f64, z f64) s64 {
-  ds_line(d, root, 2, x, y, z)
-  $~ w s64 = 0
-  * i 0 d.hits.n {
-    w += d.hits.p[i].sgn
-  }
-  ^ w
+  ^ s
 }
 
 ; ---- distances ----------------------------------------------------------------
 
-@ ds_dot (a *f64, c *f64) f64 {
-  ^ ((a[0] * c[0]) + (a[1] * c[1])) + (a[2] * c[2])
-}
-
-@ ds_clamp01 (x f64) f64 {
-  ^ fmin(fmax(x, 0.0), 1.0)
-}
-
-; squared distance from p to the point a + (s * e) + (t * f)
-@ ds_away (p *f64, a *f64, e *f64, f *f64, s f64, t f64) f64 {
-  $~ sum f64 = 0.0
-  * i 0 3 {
-    $ g f64 = ((a[i] + (s * e[i])) + (t * f[i])) - p[i]
-    sum += g * g
-  }
-  ^ sum
-}
-
-; squared distance from the point p to the triangle with corners q[0..8]
-@ ds_pt_tri (p *f64, q *f64) f64 {
-  $~ e [3]f64
-  $~ f [3]f64
-  $~ g [3]f64
-  * i 0 3 {
-    e[i] = q[i + 3] - q[i]
-    f[i] = q[i + 6] - q[i]
-    g[i] = p[i] - q[i]
-  }
-  $ ee f64 = ds_dot(&e[0], &e[0])
-  $ ef f64 = ds_dot(&e[0], &f[0])
-  $ ff f64 = ds_dot(&f[0], &f[0])
-  $ eg f64 = ds_dot(&e[0], &g[0])
-  $ fg f64 = ds_dot(&f[0], &g[0])
-  $ det f64 = (ee * ff) - (ef * ef)
-  ? det > (1.0e-14 * (ee * ff)) {
-    $ s f64 = ((ff * eg) - (ef * fg)) / det
-    $ t f64 = ((ee * fg) - (ef * eg)) / det
-    ? (s >= 0.0) && (t >= 0.0) && ((s + t) <= 1.0) {
-      ^ ds_away(p, q, &e[0], &f[0], s, t)
-    }
-  }
-  ; the nearest point is on an edge
-  $~ best f64 = DS_FAR * DS_FAR
-  ? ee > 0.0 {
-    best = ds_away(p, q, &e[0], &f[0], ds_clamp01(eg / ee), 0.0)
-  } : {
-    best = ds_dot(&g[0], &g[0])
-  }
-  ? ff > 0.0 {
-    best = fmin(best, ds_away(p, q, &e[0], &f[0], 0.0, ds_clamp01(fg / ff)))
-  }
-  $ hh f64 = (ee + ff) - (2.0 * ef)
-  ? hh > 0.0 {
-    $ t f64 = ds_clamp01(((ee - ef) + (fg - eg)) / hh)
-    best = fmin(best, ds_away(p, q, &e[0], &f[0], 1.0 - t, t))
-  }
-  ^ best
-}
-
-; squared distance between the segments a-b and c-d
-@ ds_seg_seg (a *f64, z *f64, c *f64, y *f64) f64 {
-  $~ e [3]f64
-  $~ f [3]f64
-  $~ r [3]f64
-  * i 0 3 {
-    e[i] = z[i] - a[i]
-    f[i] = y[i] - c[i]
-    r[i] = a[i] - c[i]
-  }
+; squared distance between the segments a-c and p-q; either may be a single point
+@ ds_seg (a *f64, c *f64, p *f64, q *f64) f64 {
+  $~ e [3]f64 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]]
+  $~ f [3]f64 = [q[0] - p[0], q[1] - p[1], q[2] - p[2]]
+  $~ r [3]f64 = [a[0] - p[0], a[1] - p[1], a[2] - p[2]]
   $ ee f64 = ds_dot(&e[0], &e[0])
   $ ff f64 = ds_dot(&f[0], &f[0])
   $ ef f64 = ds_dot(&e[0], &f[0])
   $ er f64 = ds_dot(&e[0], &r[0])
   $ fr f64 = ds_dot(&f[0], &r[0])
-  $~ s f64 = 0.0
+  $~ s f64 = ds_frac((ef * fr) - (er * ff), (ee * ff) - (ef * ef))
+  $ t f64 = ds_frac((ef * s) + fr, ff)
+  s = ds_frac((ef * t) - er, ee)
+  * i 0 3 {
+    r[i] += (s * e[i]) - (t * f[i])
+  }
+  ^ ds_dot(&r[0], &r[0])
+}
+
+; squared distance to the plane of the triangle q from the point of a-c nearest to it: 0 where a-c goes
+; through. DS_FAR when that point is not over q
+@ ds_face (a *f64, c *f64, q *f64) f64 {
+  $~ n [3]f64
+  $~ m [3]f64
+  ds_normal(q, q + 3, q + 6, &n[0])
+  $ ha f64 = ds_dot(a, &n[0]) - ds_dot(q, &n[0])
+  $ hc f64 = ds_dot(c, &n[0]) - ds_dot(q, &n[0])
   $~ t f64 = 0.0
-  $ det f64 = (ee * ff) - (ef * ef)
-  ? det > (1.0e-14 * (ee * ff)) {
-    s = ds_clamp01(((ef * fr) - (er * ff)) / det)
+  ? (ha < 0.0) != (hc < 0.0) {
+    t = ha / (ha - hc)
+  } : ? fabs(hc) < fabs(ha) {
+    t = 1.0
   }
-  ? ff > 0.0 {
-    t = ((ef * s) + fr) / ff
-  }
-  ? (t < 0.0) || (t > 1.0) || (ff == 0.0) {
-    t = ds_clamp01(t)
-    ? ee > 0.0 {
-      s = ds_clamp01(((ef * t) - er) / ee)
+  $~ x [3]f64 = [a[0] + (t * (c[0] - a[0])), a[1] + (t * (c[1] - a[1])), a[2] + (t * (c[2] - a[2]))]
+  * k 0 3 {
+    ds_normal(&x[0], q + (k * 3), q + (((k + 1) % 3) * 3), &m[0])
+    ? !(ds_dot(&m[0], &n[0]) > 0.0) {
+      ^ DS_FAR
     }
   }
-  $~ sum f64 = 0.0
-  * i 0 3 {
-    $ g f64 = (r[i] + (s * e[i])) - (t * f[i])
-    sum += g * g
-  }
-  ^ sum
+  $ h f64 = ha + (t * (hc - ha))
+  ^ (h * h) / ds_dot(&n[0], &n[0])
 }
 
-; heights of p's corners over the plane of q, into h; returns the least squared distance they allow
-@ ds_over (p *f64, q *f64, h *f64) f64 {
-  $~ e [3]f64
-  $~ f [3]f64
+; brings best down to the squared distance between the surfaces under two nodes, if that is less
+@ ds_gap (d *%Ds, x s64, y s64, best *f64) v {
+  $ nx *%DsNode = d.nodes.p + x
+  $ ny *%DsNode = d.nodes.p + y
+  ? ds_apart(&nx.b[0], &ny.b[0]) >= best[0] {
+    ^
+  }
+  ? ny.size > nx.size {
+    ds_gap(d, y, x, best)
+    ^
+  }
+  ? nx.size > 0.0 {
+    ; open the larger one, its nearer half first
+    $ near f64 = ds_apart(&d.nodes.p[nx.kid[0]].b[0], &ny.b[0])
+    $ first s64 = s64(ds_apart(&d.nodes.p[nx.kid[1]].b[0], &ny.b[0]) < near)
+    ds_gap(d, nx.kid[first], y, best)
+    ds_gap(d, nx.kid[1 - first], y, best)
+    ^
+  }
+  $ p *f64 = &d.tris.p[min(nx.tri, ny.tri)].v[0]
+  $ q *f64 = &d.tris.p[max(nx.tri, ny.tri)].v[0]
   * i 0 3 {
-    e[i] = q[i + 3] - q[i]
-    f[i] = q[i + 6] - q[i]
-  }
-  $~ n [3]f64 = [(e[1] * f[2]) - (e[2] * f[1]), (e[2] * f[0]) - (e[0] * f[2]), (e[0] * f[1]) - (e[1] * f[0])]
-  $ l f64 = sqrt(ds_dot(&n[0], &n[0]))
-  ? l < 1.0e-12 {
-    h[0] = 0.0
-    h[1] = 0.0
-    h[2] = 0.0
-    ^ 0.0
-  }
-  * c 0 3 {
-    $ o s64 = c * 3
-    h[c] = ((((p[o] - q[0]) * n[0]) + ((p[o + 1] - q[1]) * n[1])) + ((p[o + 2] - q[2]) * n[2])) / l
-  }
-  ? ((h[0] > 0.0) && (h[1] > 0.0) && (h[2] > 0.0)) || ((h[0] < 0.0) && (h[1] < 0.0) && (h[2] < 0.0)) {
-    $ m f64 = fmin(fabs(h[0]), fmin(fabs(h[1]), fabs(h[2])))
-    ^ (m * m)
-  }
-  ^ 0.0
-}
-
-; true when an edge of p, whose corners are h over the plane of q, goes through q
-@ ds_pierce (p *f64, q *f64, h *f64) b {
-  * c 0 3 {
-    $ o s64 = c * 3
-    $ m s64 = (c + 1) % 3
-    ? ((h[c] > 0.0) && (h[m] < 0.0)) || ((h[c] < 0.0) && (h[m] > 0.0)) {
-      $ t f64 = h[c] / (h[c] - h[m])
-      $~ x [3]f64
-      * i 0 3 {
-        x[i] = p[o + i] + (t * (p[(m * 3) + i] - p[o + i]))
-      }
-      ? ds_pt_tri(&x[0], q) < 1.0e-12 {
-        ^ 1
-      }
-    }
-  }
-  ^ 0
-}
-
-; squared distance between two triangles, or some number of at least lim when they are that far apart
-@ ds_tri_tri (a *f32, c *f32, lim f64) f64 {
-  $~ p [9]f64
-  $~ q [9]f64
-  * i 0 9 {
-    p[i] = f64(a[i])
-    q[i] = f64(c[i])
-  }
-  $~ hp [3]f64
-  $~ hq [3]f64
-  $ low f64 = fmax(ds_over(&p[0], &q[0], &hp[0]), ds_over(&q[0], &p[0], &hq[0]))
-  ? low >= lim {
-    ^ low
-  }
-  ? (low == 0.0) && (ds_pierce(&p[0], &q[0], &hp[0]) || ds_pierce(&q[0], &p[0], &hq[0])) {
-    ^ 0.0
-  }
-  $~ best f64 = lim
-  * i 0 3 {
-    best = fmin(best, ds_pt_tri(&p[i * 3], &q[0]))
-    best = fmin(best, ds_pt_tri(&q[i * 3], &p[0]))
+    $ a *f64 = p + (i * 3)
+    $ c *f64 = p + (((i + 1) % 3) * 3)
+    best[0] = fmin(best[0], ds_face(a, c, q))
     * j 0 3 {
-      best = fmin(best, ds_seg_seg(&p[i * 3], &p[((i + 1) % 3) * 3], &q[j * 3], &q[((j + 1) % 3) * 3]))
+      best[0] = fmin(best[0], ds_seg(a, c, q + (j * 3), q + (((j + 1) % 3) * 3)))
     }
+    ? min(x, y) == 0 {
+      ^
+    }
+    best[0] = fmin(best[0], ds_face(q + (i * 3), q + (((i + 1) % 3) * 3), p))
   }
-  ^ best
 }
 
-; squared distance from a point to a node's box
-@ ds_pt_box (nd *%DsNode, x f64, y f64, z f64) f64 {
-  $ dx f64 = fmax(fmax(f64(nd.x0) - x, x - f64(nd.x1)), 0.0)
-  $ dy f64 = fmax(fmax(f64(nd.y0) - y, y - f64(nd.y1)), 0.0)
-  $ dz f64 = fmax(fmax(f64(nd.z0) - z, z - f64(nd.z1)), 0.0)
-  ^ ((dx * dx) + (dy * dy)) + (dz * dz)
-}
-
-; squared distance from a point to the nearest triangle under root, or lim when none is nearer than that
-@ ds_nearest (d *%Ds, root s64, x f64, y f64, z f64, lim f64) f64 {
-  $~ p [3]f64 = [x, y, z]
-  $~ q [9]f64
+; squared distance from the point p to the surface under root, or lim when it is at least that
+@ ds_nearest (d *%Ds, root s64, p *f64, lim f64) f64 {
   $~ best f64 = lim
-  $ st *s64 = d.st
-  st[0] = root
-  $~ sp s64 = 1
-  * sp > 0 {
-    sp -= 1
-    $ at s64 = st[sp]
-    $ nd *%DsNode = d.nodes.p + at
-    ? ds_pt_box(nd, x, y, z) >= best {
-      *>
-    }
-    $ n s64 = s64(nd.n)
-    $ first s64 = s64(nd.a)
-    ? n < 0 {
-      ; the nearer child is looked at first
-      ? ds_pt_box(d.nodes.p + first, x, y, z) < ds_pt_box(d.nodes.p - n, x, y, z) {
-        st[sp] = -n
-        st[sp + 1] = first
-      } : {
-        st[sp] = first
-        st[sp + 1] = -n
-      }
-      sp += 2
-      *>
-    }
-    ? at >= d.topat {
-      st[sp] = d.pieces.p[first].root
-      sp += 1
-      *>
-    }
-    * i first (first + n) {
-      $ s *f32 = *f32(d.tris + i)
-      * j 0 9 {
-        q[j] = f64(s[j])
-      }
-      best = fmin(best, ds_pt_tri(&p[0], &q[0]))
-    }
+  * i 0 3 {
+    cp(*u8(&d.tris.p[0].v[i * 3]), *u8(p), 24)
   }
-  ^ best
-}
-
-; squared distance between two nodes' boxes
-@ ds_box_box (a *%DsNode, c *%DsNode) f64 {
-  $ dx f64 = f64(\vmax(\vmax(a.x0 - c.x1, c.x0 - a.x1), f32(0.0)))
-  $ dy f64 = f64(\vmax(\vmax(a.y0 - c.y1, c.y0 - a.y1), f32(0.0)))
-  $ dz f64 = f64(\vmax(\vmax(a.z0 - c.z1, c.z0 - a.z1), f32(0.0)))
-  ^ ((dx * dx) + (dy * dy)) + (dz * dz)
-}
-
-; the widest side of a node's box
-@ ds_wide (a *%DsNode) f32 {
-  ^ \vmax(\vmax(a.x1 - a.x0, a.y1 - a.y0), a.z1 - a.z0)
-}
-
-; squared distance between the surfaces under two nodes, or lim when they are at least that far apart
-@ ds_gap (d *%Ds, ra s64, rb s64, lim f64) f64 {
-  $~ best f64 = lim
-  $ st *s64 = d.st
-  st[0] = ra
-  st[1] = rb
-  $~ sp s64 = 2
-  * sp > 0 {
-    sp -= 2
-    $~ x s64 = st[sp]
-    $~ y s64 = st[sp + 1]
-    $~ nx *%DsNode = d.nodes.p + x
-    $~ ny *%DsNode = d.nodes.p + y
-    ? ds_box_box(nx, ny) >= best {
-      *>
-    }
-    ? (nx.n > 0) && (ny.n > 0) {
-      * i 0 s64(nx.n) {
-        * j 0 s64(ny.n) {
-          best = fmin(best, ds_tri_tri(*f32(d.tris + (s64(nx.a) + i)), *f32(d.tris + (s64(ny.a) + j)), best))
-          ? best < 1.0e-10 {
-            ^ 0.0
-          }
-        }
-      }
-      *>
-    }
-    ; open the larger of the two
-    ? (nx.n > 0) || ((ny.n < 0) && (ds_wide(ny) > ds_wide(nx))) {
-      $ keep s64 = x
-      x = y
-      y = keep
-      nx = d.nodes.p + x
-      ny = d.nodes.p + y
-    }
-    $~ one s64 = s64(nx.a)
-    $~ two s64 = -(s64(nx.n))
-    ? ds_box_box(d.nodes.p + one, ny) < ds_box_box(d.nodes.p + two, ny) {
-      $ keep s64 = one
-      one = two
-      two = keep
-    }
-    st[sp] = one
-    st[sp + 1] = y
-    st[sp + 2] = two
-    st[sp + 3] = y
-    sp += 4
-  }
+  cp(*u8(&d.nodes.p[0].b[0]), *u8(&d.tris.p[0].v[0]), 48)
+  ds_gap(d, root, 0, &best)
   ^ best
 }
 
 ; ---- overlaps -----------------------------------------------------------------
 
-; how deep a point is inside a piece. Outside it is minus the distance, looked up no further than reach.
-@ ds_deep (d *%Ds, root s64, x f64, y f64, z f64, reach f64) f64 {
-  ? ds_wind(d, root, x, y, z) == 0 {
-    ^ 0.0 - sqrt(ds_nearest(d, root, x, y, z, reach * reach))
-  }
-  ^ sqrt(ds_nearest(d, root, x, y, z, DS_FAR))
-}
-
-; a heap with the largest bound on top
-@ ds_heap_push (h *%Vec<%DsBit>, x %DsBit) v {
-  vpush(h, x)
-  $~ i s64 = h.n - 1
-  * (i > 0) && (h.p[(i - 1) / 2].bound < h.p[i].bound) {
-    $ up s64 = (i - 1) / 2
-    $ keep %DsBit = h.p[up]
-    h.p[up] = h.p[i]
-    h.p[i] = keep
-    i = up
-  }
-}
-
-@ ds_heap_pop (h *%Vec<%DsBit>) %DsBit {
-  $ out %DsBit = h.p[0]
-  h.n -= 1
-  h.p[0] = h.p[h.n]
-  $~ i s64 = 0
-  * 1 {
-    $~ m s64 = (i * 2) + 1
-    ? m >= h.n {
-      *<
-    }
-    ? ((m + 1) < h.n) && (h.p[m + 1].bound > h.p[m].bound) {
-      m += 1
-    }
-    ? h.p[m].bound <= h.p[i].bound {
-      *<
-    }
-    $ keep %DsBit = h.p[m]
-    h.p[m] = h.p[i]
-    h.p[i] = keep
-    i = m
-  }
-  ^ out
-}
-
-; look at the middle of a triangle: it may be the deepest point yet, and no point of the triangle can be
-; deeper than its middle by more than the way to a corner
-@ ds_sink_tri (d *%Ds, root s64, t *%DsBit, best *f64) v {
-  $~ c [3]f64
-  * i 0 3 {
-    c[i] = ((t.q[i] + t.q[i + 3]) + t.q[i + 6]) / 3.0
-  }
-  $~ r f64 = 0.0
-  * k 0 3 {
-    $~ s f64 = 0.0
-    * i 0 3 {
-      $ g f64 = t.q[(k * 3) + i] - c[i]
-      s += g * g
-    }
-    r = fmax(r, s)
-  }
-  r = sqrt(r)
-  ? ds_pt_box(d.nodes.p + root, c[0], c[1], c[2]) > (r * r) {
-    ^
-  }
-  $ deep f64 = ds_deep(d, root, c[0], c[1], c[2], r)
-  best[0] = fmax(best[0], deep)
-  t.bound = fmin(t.bound, deep + r)
-  t.node = -1
-  ? t.bound > best[0] {
-    ds_heap_push(&d.heap, t')
-  }
-}
-
-; how far the deepest point of piece a's surface is inside piece c. It opens the most promising spot
-; first and stops when nothing left can be much deeper, or after `most` looks.
+; how far the deepest point of piece a's surface is inside piece c. The most promising spot is halved again
+; and again, until nothing left can be much deeper, or after `most` halvings
 @ ds_sink (d *%Ds, a s64, c s64, most s64) f64 {
   $ root s64 = d.pieces.p[c].root
   $~ best f64 = 0.0
-  $~ looks s64 = 0
-  d.heap.n = 0
-  $~ t %DsBit
-  t.bound = DS_FAR
-  t.node = d.pieces.p[a].root
-  ds_heap_push(&d.heap, t)
-  * (d.heap.n > 0) && (looks < most) {
-    t = ds_heap_pop(&d.heap)
-    ? t.bound <= (best + fmax(0.02, 0.01 * best)) {
+  $~ s %DsSpot
+  s.bound = DS_FAR
+  s.node = d.pieces.p[a].root
+  d.spots.n = 0
+  vpush(&d.spots, s)
+  * turn 0 most {
+    ; take the most promising spot
+    $~ top s64 = 0
+    * i 0 d.spots.n {
+      ? d.spots.p[i].bound > d.spots.p[top].bound {
+        top = i
+      }
+    }
+    ? (d.spots.n == 0) || (d.spots.p[top].bound <= (best + fmax(0.02, 0.01 * best))) {
       *<
     }
-    ? t.node >= 0 {
-      $ nd %DsNode = d.nodes.p[t.node]
-      ? nd.n > 0 {
-        * i 0 s64(nd.n) {
-          $~ u %DsBit = t
-          * j 0 9 {
-            u.q[j] = f64(d.tris[s64(nd.a) + i].v[j])
-          }
-          ds_sink_tri(d, root, &u, &best)
-          looks += 1
-        }
-        *>
-      }
-      $~ kid [2]s64 = [s64(nd.a), -(s64(nd.n))]
-      * i 0 2 {
-        $ m *%DsNode = d.nodes.p + kid[i]
-        ? ds_box_box(m, d.nodes.p + root) > 0.0 {
-          *>
-        }
-        $ x f64 = (f64(m.x0) + f64(m.x1)) / 2.0
-        $ y f64 = (f64(m.y0) + f64(m.y1)) / 2.0
-        $ z f64 = (f64(m.z0) + f64(m.z1)) / 2.0
-        $ hx f64 = f64(m.x1) - x
-        $ hy f64 = f64(m.y1) - y
-        $ hz f64 = f64(m.z1) - z
-        $ r f64 = sqrt(((hx * hx) + (hy * hy)) + (hz * hz))
-        $~ u %DsBit = t
-        u.node = kid[i]
-        u.bound = fmin(t.bound, ds_deep(d, root, x, y, z, r) + r)
-        looks += 1
-        ? u.bound > best {
-          ds_heap_push(&d.heap, u)
-        }
-      }
-      *>
-    }
-    ; cut the triangle in two across its longest edge
-    $~ long s64 = 0
-    $~ len f64 = -1.0
-    * k 0 3 {
-      $~ s f64 = 0.0
+    s = d.spots.p[top]
+    d.spots.p[top] = vpop(&d.spots)
+    $ nd %DsNode = d.nodes.p[s.node]
+    * half 0 2 {
+      $~ u %DsSpot = s
+      u.node = nd.kid[half]
       * i 0 3 {
-        $ g f64 = t.q[(k * 3) + i] - t.q[(((k + 1) % 3) * 3) + i]
-        s += g * g
+        ; the triangle is cut through the middle of its first side, which goes last in both halves
+        u.q[i] = s.q[(half * 3) + i]
+        u.q[i + 3] = s.q[i + 6]
+        u.q[i + 6] = (s.q[i] + s.q[i + 3]) / 2.0
       }
-      ? s > len {
-        len = s
-        long = k
+      $ kid *%DsNode = d.nodes.p + u.node
+      ? u.node > 0 {
+        cp(*u8(&u.q[0]), *u8(&d.tris.p[kid.tri].v[0]), 72)
+      }
+      ; look at the middle of the triangle: nothing in the spot is deeper than that by more than the way
+      ; to its farthest corner
+      $~ mid [3]f64 = [(u.q[0] + u.q[3] + u.q[6]) / 3.0, (u.q[1] + u.q[4] + u.q[7]) / 3.0, (u.q[2] + u.q[5] + u.q[8]) / 3.0]
+      $~ rr f64 = 0.0
+      * i 0 3 {
+        rr = fmax(rr, ds_seg(&mid[0], &mid[0], &u.q[i * 3], &u.q[i * 3]))
+      }
+      ? u.node > 0 {
+        $~ way [3]f64 = [fmax(kid.b[3] - mid[0], mid[0] - kid.b[0]), fmax(kid.b[4] - mid[1], mid[1] - kid.b[1]), fmax(kid.b[5] - mid[2], mid[2] - kid.b[2])]
+        rr = ds_dot(&way[0], &way[0])
+      }
+      $~ deep f64 = 0.0
+      ? ds_line(d, root, mid[0], mid[1], mid[2]) != 0.0 {
+        deep = sqrt(ds_nearest(d, root, &mid[0], s.bound * s.bound))
+      } : {
+        deep = -sqrt(ds_nearest(d, root, &mid[0], rr))
+      }
+      best = fmax(best, deep)
+      u.bound = fmin(s.bound, deep + sqrt(rr))
+      ? u.bound > best {
+        vpush(&d.spots, u)
       }
     }
-    $~ one %DsBit = t
-    $~ two %DsBit = t
-    $ n s64 = (long + 1) % 3
-    * i 0 3 {
-      $ m f64 = (t.q[(long * 3) + i] + t.q[(n * 3) + i]) / 2.0
-      one.q[(n * 3) + i] = m
-      two.q[(long * 3) + i] = m
-    }
-    ds_sink_tri(d, root, &one, &best)
-    ds_sink_tri(d, root, &two, &best)
-    looks += 2
   }
   ^ best
 }
 
-; two pieces whose surfaces lie on each other (the same shape added twice) share space although no
-; surface point is deep. Try some points in the middle of a: twice the depth that both have there.
-@ ds_shared (d *%Ds, a s64, c s64) f64 {
-  $ pa *%DsPiece = d.pieces.p + a
-  $ rc s64 = d.pieces.p[c].root
-  $~ best f64 = 0.0
+; true when piece a's surface lies on piece c's: the same shape added twice
+@ ds_twin (d *%Ds, a s64, c s64) b {
   * i 0 12 {
-    $ t *%DsTri = d.tris + (pa.first + ((i * pa.nt) / 12))
-    $~ m [3]f64
-    * j 0 3 {
-      m[j] = ((f64(t.v[j]) + f64(t.v[j + 3])) + f64(t.v[j + 6])) / 3.0
-    }
-    ; from below the piece, the first stretch of the line up through this point that is inside it
-    ds_line(d, pa.root, 2, m[0], m[1], 0.0 - DS_FAR)
-    $~ lo f64 = DS_FAR
-    $~ hi f64 = DS_FAR
-    * j 0 d.hits.n {
-      $ x f64 = d.hits.p[j].t
-      ? x < lo {
-        hi = lo
-        lo = x
-      } : ? x < hi {
-        hi = x
-      }
-    }
-    ? hi < DS_FAR {
-      $ z f64 = (lo + hi) / 2.0
-      $ da f64 = ds_deep(d, pa.root, m[0], m[1], z, 1.0)
-      ? da > (best / 2.0) {
-        best = fmax(best, 2.0 * fmin(da, ds_deep(d, rc, m[0], m[1], z, 1.0)))
-      }
+    $ ids *%Vec<s64> = &d.pieces.p[a].ids
+    $ t *%DsTri = d.tris.p + ids.p[(i * ids.n) / 12]
+    ? ds_nearest(d, d.pieces.p[c].root, &t.v[(i % 3) * 3], 1.0) >= (DS_TOUCH * DS_TOUCH) {
+      ^ 0
     }
   }
-  ^ best
+  ^ 1
 }
 
 ; ---- taking the model apart ----------------------------------------------------
 
-@ ds_root (up *s64, i s64) s64 {
-  $~ x s64 = i
-  * up[x] != x {
-    up[x] = up[up[x]]
-    x = up[x]
+; add triangle v's thin pyramid from the origin to m: volume times middle, then volume. Returns v's area
+@ ds_weigh (v *f64, m *f64) f64 {
+  $~ n [3]f64
+  $ area f64 = ds_normal(v, v + 3, v + 6, &n[0])
+  $ vol f64 = ds_dot(v, &n[0]) / 6.0
+  * i 0 3 {
+    m[i] += vol * ((v[i] + v[i + 3] + v[i + 6]) / 4.0)
   }
-  ^ x
+  m[3] += vol
+  ^ area
 }
 
-@ ds_union (up *s64, a s64, c s64) v {
-  up[ds_root(up, a)] = ds_root(up, c)
-}
-
-; a table with room for n entries, all empty; returns its size less one
-@ ds_table (n s64, t **s64) s64 {
-  $~ size s64 = 64
-  * size < (n * 2) {
-    size *= 2
-  }
-  t[0] = *s64(new(size * 8))
-  * i 0 size {
-    t[0][i] = -1
-  }
-  ^ (size - 1)
-}
-
-; a number for every vertex, the same for vertices at the same place
-@ ds_places (m *%Mesh) *s64 {
-  $ id *s64 = *s64(new((m.nv + 1) * 8))
-  $~ tab *s64 = *s64(0)
-  $ mask s64 = ds_table(m.nv, &tab)
-  * i 0 m.nv {
-    $ p *f32 = m.v + (i * 3)
-    $~ w [3]f32 = [p[0] + 0.0, p[1] + 0.0, p[2] + 0.0]
-    $ bits *u32 = *u32(&w[0])
-    $~ at s64 = s64(ihash((((s64(bits[0]) * 1000003) + s64(bits[1])) * 1000033) + s64(bits[2]))) & mask
-    id[i] = i
-    * tab[at] >= 0 {
-      $ q *f32 = m.v + (tab[at] * 3)
-      ? (q[0] == p[0]) && (q[1] == p[1]) && (q[2] == p[2]) {
-        id[i] = tab[at]
-        *<
-      }
-      at = (at + 1) & mask
-    }
-    ? id[i] == i {
-      tab[at] = i
-    }
-  }
-  del(*u8(tab))
-  ^ id
-}
-
-; split one part into pieces, and build a tree and the solid volume of each
+; split one part into pieces, with the area, the solid volume and a tree for each
 @ ds_load (d *%Ds, part s64) v {
-  $ m *%Mesh = &d.k.parts.p[part].m
-  $ id *s64 = ds_places(m)
-  $ up *s64 = *s64(new((m.nv + 1) * 8))
-  $ num *s64 = *s64(new((m.nv + 1) * 8))
+  $~ m %Mesh = mesh_copy(&d.k.parts.p[part].m)
+  mesh_weld(&m, 0.00001)
+  $ up *s64 = simp_zi(m.nv)
+  $ num *s64 = simp_zi(m.nv)
+  $ edges *s64 = simp_zi(m.nv)
+  $ sums *f64 = simp_zf(m.nv * 4)
   * i 0 m.nv {
     up[i] = i
-    num[i] = -1
   }
-  ; tri: the corners of every triangle that has three different ones
-  $ tri *s64 = *s64(new((m.nt * 24) + 8))
-  $~ nt s64 = 0
+  * i 0 (m.nt * 3) {
+    up[mesh_uf_find(up, s64(m.t[i]))] = mesh_uf_find(up, s64(m.t[i - (i % 3)]))
+  }
+  $ from s64 = d.tris.n
   * t 0 m.nt {
-    $ a s64 = id[s64(m.t[t * 3])]
-    $ e s64 = id[s64(m.t[(t * 3) + 1])]
-    $ f s64 = id[s64(m.t[(t * 3) + 2])]
-    ? (a != e) && (e != f) && (a != f) {
-      tri[nt * 3] = a
-      tri[(nt * 3) + 1] = e
-      tri[(nt * 3) + 2] = f
-      nt += 1
-      ds_union(up, a, e)
-      ds_union(up, e, f)
+    $~ fresh %DsTri
+    fresh.piece = mesh_uf_find(up, s64(m.t[t * 3]))
+    * c 0 3 {
+      $ a s64 = s64(m.t[(t * 3) + c])
+      $ e s64 = s64(m.t[(t * 3) + ((c + 1) % 3)])
+      ; every edge adds a mark one way and takes it off the other way: 0 is left when a skin is closed
+      $ way s64 = 1 - (2 * s64(a > e))
+      edges[fresh.piece] += way * s64(ihash((min(a, e) * m.nv) + max(a, e)))
+      * i 0 3 {
+        fresh.v[(c * 3) + i] = f64(m.v[(a * 3) + i])
+      }
+    }
+    ds_weigh(&fresh.v[0], sums + (fresh.piece * 4))
+    vpush(&d.tris, fresh)
+  }
+  ; the inner skin of a hollow piece comes apart from the outer one and faces inward: join it to the
+  ; smallest solid round its first point. When there is none it's a piece built inside out
+  $ turns *f64 = simp_zf(m.nv)
+  * i 0 m.nv {
+    ? (edges[i] != 0) || (sums[(i * 4) + 3] >= 0.0) {
+      *>
+    }
+    set(*u8(turns), 0, m.nv * 8)
+    * t from (d.tris.n) {
+      $~ z f64 = 0.0
+      $ s f64 = ds_cross(&d.tris.p[t].v[0], f64(m.v[i * 3]), f64(m.v[(i * 3) + 1]), &z)
+      ? z >= f64(m.v[(i * 3) + 2]) {
+        turns[d.tris.p[t].piece] += s
+      }
+    }
+    $~ least f64 = DS_FAR
+    * j 0 m.nv {
+      $ vol f64 = sums[(j * 4) + 3]
+      ? (turns[j] != 0.0) && (edges[j] == 0) && (vol > 0.0) && (vol < least) {
+        up[i] = j
+        least = vol
+      }
     }
   }
-  ; number the pieces, then sort the triangles by piece
+  ; number the pieces, then grow a tree for each
   $ base s64 = d.pieces.n
-  $~ np s64 = 0
-  * t 0 nt {
-    $ r s64 = ds_root(up, tri[t * 3])
-    ? num[r] < 0 {
-      num[r] = np
-      np += 1
+  * t from (d.tris.n) {
+    $ r s64 = up[d.tris.p[t].piece]
+    ? num[r] == 0 {
+      $~ fresh %DsPiece
+      fresh.part = part
+      fresh.closed = edges[r] == 0
+      vpush(&d.pieces, fresh)
+      num[r] = d.pieces.n
     }
+    $ p *%DsPiece = d.pieces.p + (num[r] - 1)
+    vpush(&p.ids, t)
+    d.tris.p[t].piece = num[r] - 1
+    d.parts.p[part].area += ds_weigh(&d.tris.p[t].v[0], &p.m[0])
   }
-  ? np > DS_LOOSE {
-    np = 1
-    d.loose = 1
-    * i 0 m.nv {
-      num[i] = 0
-    }
-  }
-  * i 0 np {
-    $~ p %DsPiece
-    p.part = part
-    p.closed = 1
-    p.flip = 1
-    vpush(&d.pieces, p)
-  }
-  $ pieces *%DsPiece = d.pieces.p + base
-  * t 0 nt {
-    $ p *%DsPiece = pieces + num[ds_root(up, tri[t * 3])]
-    p.nt += 1
-  }
-  $~ at s64 = d.nt
-  * i 0 np {
-    pieces[i].first = at
-    at += pieces[i].nt
-    pieces[i].nt = 0
-  }
-  $ ids *s32 = *s32(new((nt + 1) * 4))
-  $ bx *f32 = *f32(new((nt + 1) * 24))
-  * t 0 nt {
-    $ p *%DsPiece = pieces + num[ds_root(up, tri[t * 3])]
-    ids[(p.first - d.nt) + p.nt] = s32(t)
-    p.nt += 1
-    * a 0 3 {
-      $ x f32 = m.v[(tri[t * 3] * 3) + a]
-      $ y f32 = m.v[(tri[(t * 3) + 1] * 3) + a]
-      $ z f32 = m.v[(tri[(t * 3) + 2] * 3) + a]
-      bx[(t * 6) + a] = \vmin(x, \vmin(y, z))
-      bx[((t * 6) + a) + 3] = \vmax(x, \vmax(y, z))
-    }
-  }
-  ; a piece is closed when every edge is used as often one way as the other
-  $~ tab *s64 = *s64(0)
-  $ mask s64 = ds_table(nt * 3, &tab)
-  $ uses *s32 = *s32(new((mask + 1) * 4))
-  set(*u8(uses), 0, (mask + 1) * 4)
-  * t 0 (nt * 3) {
-    $ p s64 = tri[t]
-    $~ q s64 = tri[t + 1]
-    ? (t % 3) == 2 {
-      q = tri[t - 2]
-    }
-    $ key s64 = (min(p, q) * m.nv) + max(p, q)
-    $~ s s64 = s64(ihash(key)) & mask
-    * (tab[s] >= 0) && (tab[s] != key) {
-      s = (s + 1) & mask
-    }
-    tab[s] = key
-    ? p < q {
-      uses[s] += 1
-    } : {
-      uses[s] -= 1
-    }
-  }
-  * s 0 (mask + 1) {
-    ? uses[s] != 0 {
-      pieces[num[ds_root(up, tab[s] / m.nv)]].closed = 0
-    }
-  }
-  d.off = d.nt
-  * i 0 np {
-    $ p *%DsPiece = pieces + i
-    $ lo s64 = p.first - d.nt
-    p.root = ds_grow(d, ids, bx, lo, lo + p.nt, 4)
-    $ nd *%DsNode = d.nodes.p + p.root
-    p.box = %Bbox{ x0: f64(nd.x0), y0: f64(nd.y0), z0: f64(nd.z0), x1: f64(nd.x1), y1: f64(nd.y1), z1: f64(nd.z1) }
-    ; volume and middle of mass, summed over thin pyramids from the box's middle
-    $ ox f64 = (p.box.x0 + p.box.x1) / 2.0
-    $ oy f64 = (p.box.y0 + p.box.y1) / 2.0
-    $ oz f64 = (p.box.z0 + p.box.z1) / 2.0
-    * j lo (lo + p.nt) {
-      $ t s64 = s64(ids[j]) * 3
-      $ out *%DsTri = d.tris + (d.nt + j)
-      out.piece = s32(base + i)
-      * c 0 9 {
-        out.v[c] = m.v[(tri[t + (c / 3)] * 3) + (c % 3)]
-      }
-      $ ax f64 = f64(out.v[0]) - ox
-      $ ay f64 = f64(out.v[1]) - oy
-      $ az f64 = f64(out.v[2]) - oz
-      $ ex f64 = f64(out.v[3]) - ox
-      $ ey f64 = f64(out.v[4]) - oy
-      $ ez f64 = f64(out.v[5]) - oz
-      $ fx f64 = f64(out.v[6]) - ox
-      $ fy f64 = f64(out.v[7]) - oy
-      $ fz f64 = f64(out.v[8]) - oz
-      $ v f64 = (((ax * ((ey * fz) - (ez * fy))) + (ay * ((ez * fx) - (ex * fz)))) + (az * ((ex * fy) - (ey * fx)))) / 6.0
-      p.vol += v
-      p.mx += v * (ox + (((ax + ex) + fx) / 4.0))
-      p.my += v * (oy + (((ay + ey) + fy) / 4.0))
-      p.mz += v * (oz + (((az + ez) + fz) / 4.0))
-      p.area += ds_area(out)
-    }
-  }
-  d.nt = at
-  ds_pockets(d, base)
-  del(*u8(id))
-  del(*u8(up))
-  del(*u8(num))
-  del(*u8(tri))
-  del(*u8(ids))
-  del(*u8(bx))
-  del(*u8(tab))
-  del(*u8(uses))
-}
-
-@ ds_area (t *%DsTri) f64 {
-  $~ e [3]f64
-  $~ f [3]f64
-  * i 0 3 {
-    e[i] = f64(t.v[i + 3]) - f64(t.v[i])
-    f[i] = f64(t.v[i + 6]) - f64(t.v[i])
-  }
-  $~ n [3]f64 = [(e[1] * f[2]) - (e[2] * f[1]), (e[2] * f[0]) - (e[0] * f[2]), (e[0] * f[1]) - (e[1] * f[0])]
-  ^ sqrt(ds_dot(&n[0], &n[0])) / 2.0
-}
-
-; the inner skin of a hollow piece comes apart from the outer one, facing inward. Put each such skin back
-; on the smallest piece round it. One with nothing round it is a piece built inside out: turn it round.
-@ ds_pockets (d *%Ds, base s64) v {
   * i base (d.pieces.n) {
-    $ p *%DsPiece = d.pieces.p + i
-    ? (!p.closed) || (p.vol >= 0.0) {
-      *>
-    }
-    $ v *f32 = &d.tris[p.first].v[0]
-    $~ home s64 = -1
-    * j base (d.pieces.n) {
-      $ q *%DsPiece = d.pieces.p + j
-      ? (!q.closed) || (q.vol <= 0.0) || (q.nt == 0) || ds_apart(&p.box, &q.box, 0.0) {
-        *>
-      }
-      ? (home >= 0) && (q.vol >= d.pieces.p[home].vol) {
-        *>
-      }
-      ? ds_wind(d, q.root, f64(v[0]), f64(v[1]), f64(v[2])) != 0 {
-        home = j
-      }
-    }
-    ? home < 0 {
-      p.vol = 0.0 - p.vol
-      p.mx = 0.0 - p.mx
-      p.my = 0.0 - p.my
-      p.mz = 0.0 - p.mz
-      p.flip = -1
-      *>
-    }
-    $ q *%DsPiece = d.pieces.p + home
-    $ from s64 = p.first
-    * t from (from + p.nt) {
-      d.tris[t].piece = s32(home)
-    }
-    $~ nd %DsNode = d.nodes.p[q.root]
-    nd.a = s32(q.root)
-    nd.n = s32(-p.root)
-    q.root = d.nodes.n
-    vpush(&d.nodes, nd)
-    q.vol += p.vol
-    q.mx += p.mx
-    q.my += p.my
-    q.mz += p.mz
-    q.area += p.area
-    p.nt = 0
+    d.pieces.p[i].root = ds_grow(d, d.pieces.p[i].ids.p, 0, d.pieces.p[i].ids.n)
   }
-  ; close the ranks: drop the pieces that went into another
-  $ now *s32 = *s32(new((d.pieces.n + 1) * 4))
-  $~ to s64 = base
-  * i base (d.pieces.n) {
-    $ p %DsPiece = d.pieces.p[i]
-    ? p.nt > 0 {
-      ? to != i {
-        d.pieces.p[to] = p
-      }
-      now[i] = s32(to)
-      to += 1
-    }
-  }
-  ? to < d.pieces.n {
-    $ from s64 = d.off
-    * t from (d.nt) {
-      d.tris[t].piece = now[s64(d.tris[t].piece)]
-    }
-    d.pieces.n = to
-  }
-  del(*u8(now))
+  d.parts.p[part].from = from
+  d.parts.p[part].to = d.tris.n
 }
 
 ; ---- how the pieces meet --------------------------------------------------------
-
-; every two pieces whose boxes come within DS_NEAR, with what they do to each other
-@ ds_find_pairs (d *%Ds) v {
-  $ st *s64 = d.st
-  $~ busy s64 = 0
-  $~ near %Vec<s64> = vnew()
-  * i 0 d.pieces.n {
-    $ p *%DsPiece = d.pieces.p + i
-    near.n = 0
-    st[0] = d.top
-    $~ sp s64 = 1
-    * sp > 0 {
-      sp -= 1
-      $ nd *%DsNode = d.nodes.p + st[sp]
-      $ bb %Bbox = %Bbox{ x0: f64(nd.x0), y0: f64(nd.y0), z0: f64(nd.z0), x1: f64(nd.x1), y1: f64(nd.y1), z1: f64(nd.z1) }
-      ? ds_apart(&p.box, &bb, DS_NEAR) {
-        *>
-      }
-      ? nd.n < 0 {
-        st[sp] = s64(nd.a)
-        st[sp + 1] = -(s64(nd.n))
-        sp += 2
-      } : ? s64(nd.a) > i {
-        vpush(&near, s64(nd.a))
-      }
-    }
-    sort_s64(&near)
-    * j 0 near.n {
-      $ x %DsPair = ds_meet(d, i, near.p[j])
-      ? (x.kind > 0) || (x.gap < DS_NEAR) {
-        vpush(&d.pairs, x)
-        ? (x.kind > 0) && (p.part != d.pieces.p[x.q].part) {
-          busy += 1
-        }
-      }
-    }
-  }
-  vfree(&near)
-  ; with very many overlaps, take a shorter look at each
-  $ most s64 = max(60, min(3000, 80000 / (busy + 1)))
-  * i 0 d.pairs.n {
-    $ x *%DsPair = d.pairs.p + i
-    $ p *%DsPiece = d.pieces.p + x.p
-    $ q *%DsPiece = d.pieces.p + x.q
-    ? (x.kind == 0) || (p.part == q.part) {
-      *>
-    }
-    ? (!p.closed) && !q.closed {
-      x.kind = 3
-      *>
-    }
-    ? q.closed {
-      x.depth = ds_sink(d, x.p, x.q, most)
-    }
-    ? p.closed {
-      x.depth = fmax(x.depth, ds_sink(d, x.q, x.p, most))
-    }
-    ? p.closed && q.closed && (x.depth < DS_TOUCH) {
-      $ both f64 = ds_shared(d, x.p, x.q)
-      ? both >= DS_TOUCH {
-        x.depth = both
-        x.twin = 1
-      }
-    }
-    ? x.depth >= DS_TOUCH {
-      x.kind = 2
-    }
-  }
-}
-
-; true when piece a, whose surface does not cross c's, is inside c
-@ ds_within (d *%Ds, a s64, c s64) b {
-  $ pa *%DsPiece = d.pieces.p + a
-  $ pc *%DsPiece = d.pieces.p + c
-  ? (!pc.closed) || ds_apart(&pa.box, &pc.box, 0.0) {
-    ^ 0
-  }
-  $ v *f32 = &d.tris[pa.first].v[0]
-  ^ (ds_wind(d, pc.root, f64(v[0]), f64(v[1]), f64(v[2])) != 0)
-}
-
-@ ds_meet (d *%Ds, i s64, j s64) %DsPair {
-  $~ x %DsPair
-  x.p = i
-  x.q = j
-  x.gap = sqrt(ds_gap(d, d.pieces.p[i].root, d.pieces.p[j].root, DS_NEAR * DS_NEAR))
-  ? x.gap < DS_TOUCH {
-    x.kind = 1
-  } : ? ds_within(d, i, j) || ds_within(d, j, i) {
-    x.kind = 1
-    x.whole = 1
-  }
-  ^ x
-}
-
-; sort the pieces into bodies, find which bodies stand on the floor, and what a floating one is nearest to
-@ ds_find_bodies (d *%Ds) v {
-  $ np s64 = d.pieces.n
-  * i 0 np {
-    d.up[i] = i
-  }
-  * i 0 d.pairs.n {
-    ? d.pairs.p[i].kind > 0 {
-      ds_union(d.up, d.pairs.p[i].p, d.pairs.p[i].q)
-    }
-  }
-  $ num *s64 = *s64(new((np + 1) * 8))
-  * i 0 np {
-    num[i] = -1
-  }
-  * i 0 np {
-    $ p *%DsPiece = d.pieces.p + i
-    $ r s64 = ds_root(d.up, i)
-    ? num[r] < 0 {
-      num[r] = d.bodies.n
-      $~ o %DsBody
-      o.z0 = p.box.z0
-      o.near = -1
-      vpush(&d.bodies, o)
-    }
-    p.body = num[r]
-    $ o *%DsBody = d.bodies.p + p.body
-    o.z0 = fmin(o.z0, p.box.z0)
-    o.floor = o.z0 <= (d.box.z0 + DS_FLOOR)
-  }
-  del(*u8(num))
-  ; the floating ones first: with a great many bodies only the first 200 are looked at
-  $~ done s64 = 0
-  * turn 0 (d.bodies.n * 2) {
-    $ i s64 = turn % d.bodies.n
-    $ o *%DsBody = d.bodies.p + i
-    ? (o.floor == (turn < d.bodies.n)) || (d.bodies.n == 1) || (done >= 200) {
-      *>
-    }
-    done += 1
-    ; the nearest piece of any other body: closest boxes first gives a short reach early
-    $~ best f64 = DS_FAR
-    * a 0 np {
-      ? d.pieces.p[a].body != i {
-        *>
-      }
-      $ ra s64 = d.pieces.p[a].root
-      $~ first s64 = -1
-      $~ low f64 = best
-      * c 0 np {
-        ? d.pieces.p[c].body != i {
-          $ g f64 = ds_box_box(d.nodes.p + ra, d.nodes.p + d.pieces.p[c].root)
-          ? g < low {
-            low = g
-            first = c
-          }
-        }
-      }
-      ? first < 0 {
-        *>
-      }
-      * c -1 np {
-        $~ e s64 = c
-        ? c < 0 {
-          e = first
-        }
-        ? d.pieces.p[e].body != i {
-          $ g f64 = ds_gap(d, ra, d.pieces.p[e].root, best)
-          ? g < best {
-            best = g
-            o.near = e
-          }
-        }
-      }
-    }
-    o.gap = sqrt(best)
-  }
-}
-
-; gather the pairs of pieces into pairs of groups
-@ ds_find_meets (d *%Ds) v {
-  $ ng s64 = d.groups.n
-  $ np s64 = d.pieces.n
-  $~ at %IMap<s64> = inew()
-  $~ seen %IMap<f64> = inew()      ; for a piece and the group it faces: 0 when they meet, else the gap
-  $~ keys %Vec<s64> = vnew()
-  * i 0 d.pairs.n {
-    $ x *%DsPair = d.pairs.p + i
-    $~ p s64 = x.p
-    $~ q s64 = x.q
-    ? d.pieces.p[p].part == d.pieces.p[q].part {
-      *>
-    }
-    ? ds_group(d, p) > ds_group(d, q) {
-      p = x.q
-      q = x.p
-    }
-    $ key s64 = (ds_group(d, p) * ng) + ds_group(d, q)
-    $~ s s64 = iget(&at, key, -1)
-    ? s < 0 {
-      s = d.meets.n
-      iset(&at, key, s)
-      $~ m %DsMeet
-      m.g = ds_group(d, p)
-      m.h = ds_group(d, q)
-      m.lo = DS_FAR
-      m.gap = DS_FAR
-      vpush(&d.meets, m)
-    }
-    $ m *%DsMeet = d.meets.p + s
-    $~ gap f64 = x.gap
-    ? x.kind > 0 {
-      gap = 0.0
-      m.met += 1
-      m.lo = fmin(m.lo, x.depth)
-      m.hi = fmax(m.hi, x.depth)
-      m.whole = m.whole || x.whole
-      m.twin = m.twin || x.twin
-      m.open = m.open || (x.kind == 3)
-    } : {
-      m.gap = fmin(m.gap, gap)
-    }
-    $~ who [2]s64 = [p, q]
-    * side 0 2 {
-      $ k s64 = (((s * 2) + side) * np) + who[side]
-      ? !ihas(&seen, k) {
-        vpush(&keys, k)
-      }
-      iset(&seen, k, fmin(gap, iget(&seen, k, DS_FAR)))
-    }
-  }
-  * i 0 keys.n {
-    $ g f64 = iget(&seen, keys.p[i], 0.0)
-    ? g > 0.0 {
-      $ m *%DsMeet = d.meets.p + (keys.p[i] / (np * 2))
-      $ side s64 = (keys.p[i] / np) % 2
-      m.miss[side] += 1
-      m.far[side] = fmax(m.far[side], g)
-    }
-  }
-  ifree(&at)
-  ifree(&seen)
-  vfree(&keys)
-}
 
 @ ds_group (d *%Ds, piece s64) s64 {
   ^ d.parts.p[d.pieces.p[piece].part].group
 }
 
+; true when piece a, whose surface does not cross c's, is inside c
+@ ds_within (d *%Ds, a s64, c s64) b {
+  $ v *f64 = &d.tris.p[d.nodes.p[d.pieces.p[a].root].tri].v[0]
+  ^ d.pieces.p[c].closed && (ds_line(d, d.pieces.p[c].root, v[0], v[1], v[2]) != 0.0)
+}
+
+; every two pieces that come within DS_NEAR of each other, gathered into pairs of groups
+@ ds_find_pairs (d *%Ds) v {
+  $~ busy s64 = 1
+  * i 0 d.pieces.n {
+    $ next s64 = i + 1
+    * j next (d.pieces.n) {
+      $~ x %DsPair = %DsPair{ p: i, q: j, met: 0, whole: 0, gap: DS_NEAR * DS_NEAR }
+      ds_gap(d, d.pieces.p[i].root, d.pieces.p[j].root, &x.gap)
+      x.gap = sqrt(x.gap)
+      x.whole = (x.gap >= DS_TOUCH) && (ds_within(d, i, j) || ds_within(d, j, i))
+      x.met = x.whole || (x.gap < DS_TOUCH)
+      ? x.met || (x.gap < DS_NEAR) {
+        vpush(&d.pairs, x)
+        busy += s64(d.pieces.p[i].part != d.pieces.p[j].part) * (1 + ((d.pieces.p[i].ids.n + d.pieces.p[j].ids.n) / 15000))
+      }
+    }
+    ? d.pairs.n > DS_MOST {
+      d.skip = 1
+      ^
+    }
+  }
+  * i 0 d.pairs.n {
+    $ x *%DsPair = d.pairs.p + i
+    $ p *%DsPiece = d.pieces.p + x.p
+    $ q *%DsPiece = d.pieces.p + x.q
+    ? p.part == q.part {
+      *>
+    }
+    $ g s64 = min(ds_group(d, x.p), ds_group(d, x.q))
+    $ h s64 = max(ds_group(d, x.p), ds_group(d, x.q))
+    $~ at s64 = 0
+    * (at < d.meets.n) && ((d.meets.p[at].g != g) || (d.meets.p[at].h != h)) {
+      at += 1
+    }
+    ? at == d.meets.n {
+      vpush(&d.meets, %DsMeet{ g: g, h: h, what: 2, whole: 0, twin: 0, open: 0, lo: DS_FAR, hi: 0.0, gap: DS_FAR })
+    }
+    $ m *%DsMeet = d.meets.p + at
+    m.gap = fmin(m.gap, x.gap)
+    ? !x.met {
+      *>
+    }
+    ; with many pairs, or very fine ones, take a shorter look at each
+    $ most s64 = max(30, min(2000, 120000 / busy))
+    $~ depth f64 = 0.0
+    ? q.closed {
+      depth = ds_sink(d, x.p, x.q, most)
+    }
+    ? p.closed {
+      depth = fmax(depth, ds_sink(d, x.q, x.p, most))
+    }
+    m.lo = fmin(m.lo, depth)
+    m.hi = fmax(m.hi, depth)
+    m.whole = m.whole || x.whole
+    m.open = m.open || !(p.closed || q.closed)
+    m.twin = m.twin || (p.closed && q.closed && (depth < DS_TOUCH) && ds_twin(d, x.p, x.q))
+    m.what = s64(!(m.twin || m.open || (m.hi >= DS_TOUCH)))
+  }
+}
+
+; sort the pieces into clumps, see which stand on the floor, and find what each is nearest to
+@ ds_find_clumps (d *%Ds) v {
+  $ up *s64 = simp_zi(d.pieces.n)
+  * i 0 d.pieces.n {
+    up[i] = i
+  }
+  * i 0 d.pairs.n {
+    ? d.pairs.p[i].met {
+      $ a s64 = mesh_uf_find(up, d.pairs.p[i].p)
+      $ c s64 = mesh_uf_find(up, d.pairs.p[i].q)
+      up[max(a, c)] = min(a, c)
+    }
+  }
+  * i 0 d.pieces.n {
+    $ p *%DsPiece = d.pieces.p + i
+    $ first s64 = mesh_uf_find(up, i)
+    ? first == i {
+      $~ fresh %DsClump
+      fresh.b = d.nodes.p[p.root].b
+      fresh.gap = DS_FAR
+      vpush(&d.clumps, fresh)
+      p.clump = d.clumps.n - 1
+    }
+    p.clump = d.pieces.p[first].clump
+    ds_cover(&d.clumps.p[p.clump].b[0], &d.nodes.p[p.root].b[0])
+  }
+  * i 0 d.pieces.n {
+    $ o *%DsClump = d.clumps.p + d.pieces.p[i].clump
+    * j 0 d.pieces.n {
+      $ was f64 = o.gap
+      ? d.pieces.p[j].clump != d.pieces.p[i].clump {
+        ds_gap(d, d.pieces.p[i].root, d.pieces.p[j].root, &o.gap)
+      }
+      ? o.gap < was {
+        o.near = j
+      }
+    }
+  }
+  * i 0 d.clumps.n {
+    $ o *%DsClump = d.clumps.p + i
+    o.gap = sqrt(o.gap)
+    o.floor = o.b[2] <= (d.b[2] + DS_FLOOR)
+    ds_name(d, i)
+    ? o.floor && (d.stand < DS_THINGS) {
+      ds_balance(d, i)
+    }
+    d.stand += s64(o.floor)
+  }
+}
+
+; what a clump is made of, up to four names
+@ ds_name (d *%Ds, clump s64) v {
+  $~ o %Buf = bnew()
+  $~ kinds s64 = 0
+  $ n *s64 = simp_zi(d.groups.n)
+  * i 0 d.pieces.n {
+    $ g s64 = ds_group(d, i)
+    n[g] += s64(d.pieces.p[i].clump == clump)
+  }
+  * i 0 d.groups.n {
+    ? n[i] == 0 {
+      *>
+    }
+    $ g *%DsGroup = d.groups.p + i
+    kinds += 1
+    d.clumps.p[clump].only = i
+    ds_say(&o, (kinds > 1) && (kinds <= 4), ", ")
+    ds_say(&o, (kinds <= 4) && (n[i] == g.np), g.label)
+    ds_say(&o, (kinds <= 4) && (n[i] < g.np) && (g.np == g.n), \fmt("{} of the {} {} parts", n[i], g.n, g.label))
+    ds_say(&o, (kinds <= 4) && (n[i] < g.np) && (g.np > g.n), \fmt("{} of the {} pieces of {}", n[i], g.np, g.label))
+  }
+  ds_say(&o, kinds > 4, \fmt(" and {} more", kinds - 4))
+  ? kinds > 1 {
+    d.clumps.p[clump].only = -1
+  }
+  d.clumps.p[clump].name = bstr(&o)
+  del(*u8(n))
+}
+
 ; ---- left and right ---------------------------------------------------------------
 
 ; how much of the surface, from 0 to 1, has surface within d.tol of its mirror image about x = at.
-; Points are spread evenly over each part. With keep set, the unmatched area is noted for each group.
+; Points are spread evenly over each part. With keep set, the unmatched area is noted for each group
 @ ds_mirror (d *%Ds, at f64, keep b) f64 {
   $~ total f64 = 0.0
   $~ same f64 = 0.0
-  * i 0 d.pieces.n {
-    total += d.pieces.p[i].area
+  $~ s f64 = 0.0
+  * i 0 d.parts.n {
+    total += d.parts.p[i].area
   }
-  ? total <= 0.0 {
-    ^ 1.0
-  }
-  ; the triangles of a part lie together, so walk them all once, part by part
-  $~ from s64 = 0
-  $~ s s64 = 0
-  * from < d.nt {
-    $ part s64 = d.pieces.p[s64(d.tris[from].piece)].part
-    $~ end s64 = from
-    $~ area f64 = 0.0
-    * (end < d.nt) && (d.pieces.p[s64(d.tris[min(end, d.nt - 1)].piece)].part == part) {
-      area += ds_area(d.tris + end)
-      end += 1
-    }
-    $ n s64 = max(48, s64((6000.0 * area) / total))
-    $ step f64 = area / f64(n)
-    $~ next f64 = step / 2.0
-    $~ sum f64 = 0.0
-    * t from end {
-      $ tr *%DsTri = d.tris + t
-      sum += ds_area(tr)
-      * next < sum {
+  * i 0 d.parts.n {
+    $ p *%DsPart = d.parts.p + i
+    $ from s64 = p.from
+    $ step f64 = p.area / f64(max(200, s64((20000.0 * p.area) / total)))
+    $~ due f64 = step / 2.0
+    * t from (p.to) {
+      $ q *f64 = &d.tris.p[t].v[0]
+      $~ n [3]f64
+      due -= ds_normal(q, q + 3, q + 6, &n[0])
+      * due < 0.0 {
         ; a scattered point on this triangle
-        $~ u f64 = f64(s) * 0.7548776662466927
-        $~ v f64 = f64(s) * 0.5698402909980532
-        s += 1
-        u -= floor(u)
-        v -= floor(v)
+        $~ u f64 = (s * 0.7548776662466927) - floor(s * 0.7548776662466927)
+        $~ v f64 = (s * 0.5698402909980532) - floor(s * 0.5698402909980532)
         ? (u + v) > 1.0 {
           u = 1.0 - u
           v = 1.0 - v
         }
-        $~ p [3]f64
         * a 0 3 {
-          p[a] = ((((1.0 - u) - v) * f64(tr.v[a])) + (u * f64(tr.v[a + 3]))) + (v * f64(tr.v[a + 6]))
+          n[a] = q[a] + (u * (q[a + 3] - q[a])) + (v * (q[a + 6] - q[a]))
         }
-        $ lim f64 = d.tol * d.tol
-        ? ds_nearest(d, d.top, (2.0 * at) - p[0], p[1], p[2], lim) < lim {
+        n[0] = (2.0 * at) - n[0]
+        ? ds_nearest(d, d.all, &n[0], d.tol * d.tol) < (d.tol * d.tol) {
           same += step
         } : ? keep {
-          $ g *%DsGroup = d.groups.p + d.parts.p[part].group
-          g.off += step
+          d.groups.p[p.group].off += step
         }
-        next += step
+        s += 1.0
+        due += step
       }
     }
-    from = end
   }
   ^ fmin(1.0, same / total)
 }
 
 ; ---- balance ----------------------------------------------------------------------
 
-@ ds_turn (a *%DsPt, c *%DsPt, e *%DsPt) f64 {
-  ^ ds_side(a.x, a.y, c.x, c.y, e.x, e.y)
-}
-
-@ ds_pt_before (c *u8, a %DsPt, e %DsPt) b {
-  ^ (a.x < e.x) || ((a.x == e.x) && (a.y < e.y))
-}
-
-; the outline round a set of points, counter-clockwise, in place
-@ ds_hull (v *%Vec<%DsPt>) v {
-  sort(v, @ds_pt_before, *u8(0))
-  $~ h %Vec<%DsPt> = vnew()
-  $~ floor s64 = 1
-  * pass 0 2 {
-    * k 0 v.n {
-      $~ i s64 = k
-      ? pass == 1 {
-        i = (v.n - 1) - k
-      }
-      * (h.n > floor) && (ds_turn(h.p + (h.n - 2), h.p + (h.n - 1), v.p + i) <= 0.0) {
-        h.n -= 1
-      }
-      vpush(&h, v.p[i])
-    }
-    h.n = max(1, h.n - 1)
-    floor = h.n + 1
+; how far the points v (x, then y) reach from clump o's center of mass in a direction in degrees
+@ ds_reach (v *%Vec<f64>, o *%DsClump, deg f64) f64 {
+  $ x f64 = cos((deg * M_PI) / 180.0)
+  $ y f64 = sin((deg * M_PI) / 180.0)
+  $~ most f64 = -DS_FAR
+  * i 0 (v.n / 2) {
+    most = fmax(most, ((v.p[i * 2] - o.c[0]) * x) + ((v.p[(i * 2) + 1] - o.c[1]) * y))
   }
-  ? v.n == 0 {
-    h.n = 0
-  }
-  vfree(v)
-  v' = h
+  ^ most
 }
 
-; the outline of body i's points no more than `high` above its lowest one
-@ ds_feet (d *%Ds, i s64, high f64) %Vec<%DsPt> {
-  $~ v %Vec<%DsPt> = vnew()
-  $ z f64 = d.bodies.p[i].z0 + high
-  * t 0 d.nt {
-    $ tr *%DsTri = d.tris + t
-    ? d.pieces.p[s64(tr.piece)].body == i {
-      * c 0 3 {
-        ? f64(tr.v[(c * 3) + 2]) <= z {
-          vpush(&v, %DsPt{ x: f64(tr.v[c * 3]), y: f64(tr.v[(c * 3) + 1]) })
-        }
-      }
+; how far clump i's center of mass is inside the outline round its points no more than `high` above the
+; lowest one, or minus the distance when it is outside: the least reach in any direction
+@ ds_margin (d *%Ds, i s64, high f64) f64 {
+  $ o *%DsClump = d.clumps.p + i
+  $~ v %Vec<f64> = vnew()
+  * k 3 (d.tris.n * 3) {
+    $ t *%DsTri = d.tris.p + (k / 3)
+    $ c *f64 = &t.v[(k % 3) * 3]
+    ? (c[2] <= (o.b[2] + high)) && (d.pieces.p[t.piece].clump == i) {
+      vpush(&v, c[0])
+      vpush(&v, c[1])
     }
   }
-  ds_hull(&v)
-  ^ v
-}
-
-; how far (x, y) is inside an outline; minus the distance when it is outside. way is the shortest way out.
-@ ds_margin (h *%Vec<%DsPt>, x f64, y f64, way *%DsPt) f64 {
-  $~ inside b = (h.n >= 3)
+  ; try all the way round from the front, then ever closer to the best
   $~ best f64 = DS_FAR
-  * i 0 h.n {
-    $ a *%DsPt = h.p + i
-    $ c *%DsPt = h.p + ((i + 1) % h.n)
-    $ ex f64 = c.x - a.x
-    $ ey f64 = c.y - a.y
-    $ ll f64 = (ex * ex) + (ey * ey)
-    $~ t f64 = 0.0
-    ? ll > 0.0 {
-      t = ds_clamp01((((x - a.x) * ex) + ((y - a.y) * ey)) / ll)
+  $~ mid f64 = 90.0
+  $~ step f64 = 0.25
+  * round 0 4 {
+    * i -720 720 {
+      $ deg f64 = mid + (f64(i) * step)
+      $ reach f64 = ds_reach(&v, o, deg)
+      ? reach < (best - 0.001) {
+        best = reach
+        o.way = deg
+      }
     }
-    $ gx f64 = (a.x + (t * ex)) - x
-    $ gy f64 = (a.y + (t * ey)) - y
-    $ g f64 = sqrt((gx * gx) + (gy * gy))
-    ? g < best {
-      best = g
-      way' = %DsPt{ x: gx, y: gy }
-    }
-    ? ds_side(a.x, a.y, c.x, c.y, x, y) < 0.0 {
-      inside = 0
-    }
+    mid = o.way
+    step /= 200.0
   }
-  ? inside {
-    ^ best
-  }
-  ; outside: it goes over the other way, away from the outline
-  way.x = 0.0 - way.x
-  way.y = 0.0 - way.y
-  ^ (0.0 - best)
+  o.w = ds_reach(&v, o, 0.0) + ds_reach(&v, o, 180.0)
+  o.d = ds_reach(&v, o, 90.0) + ds_reach(&v, o, 270.0)
+  ^ best
 }
 
-; space that several pieces of body i share was counted once for each: add up what is too much, with its
-; middle, along a grid of upright lines through the overlaps
-@ ds_shared_mass (d *%Ds, i s64, m *f64) v {
-  $~ bx %Bbox = %Bbox{ x0: DS_FAR, y0: DS_FAR, z0: 0.0, x1: -DS_FAR, y1: -DS_FAR, z1: 0.0 }
-  * k 0 d.pairs.n {
-    $ x *%DsPair = d.pairs.p + k
-    $ p *%DsPiece = d.pieces.p + x.p
-    $ q *%DsPiece = d.pieces.p + x.q
-    ? (x.kind > 0) && p.closed && q.closed && (p.body == i) {
-      bx.x0 = fmin(bx.x0, fmax(p.box.x0, q.box.x0))
-      bx.y0 = fmin(bx.y0, fmax(p.box.y0, q.box.y0))
-      bx.x1 = fmax(bx.x1, fmin(p.box.x1, q.box.x1))
-      bx.y1 = fmax(bx.y1, fmin(p.box.y1, q.box.y1))
-    }
-  }
-  ? (bx.x1 <= bx.x0) || (bx.y1 <= bx.y0) {
-    ^
-  }
-  $ n s64 = 100
-  $ sx f64 = (bx.x1 - bx.x0) / f64(n)
-  $ sy f64 = (bx.y1 - bx.y0) / f64(n)
-  * a 0 n {
-    * c 0 n {
-      $ x f64 = bx.x0 + ((f64(a) + 0.5) * sx)
-      $ y f64 = bx.y0 + ((f64(c) + 0.5) * sy)
-      ds_line(d, d.top, 2, x, y, 0.0 - DS_FAR)
-      ; keep the crossings of closed pieces of this body, lowest first
-      $ h *%DsHit = d.hits.p
-      $~ nh s64 = 0
-      * k 0 d.hits.n {
-        $~ e %DsHit = h[k]
-        $ p *%DsPiece = d.pieces.p + e.piece
-        ? p.closed && (p.body == i) {
-          e.sgn = e.sgn * p.flip
-          $~ j s64 = nh
-          * (j > 0) && (h[max(j, 1) - 1].t > e.t) {
-            h[j] = h[j - 1]
-            j -= 1
-          }
-          h[j] = e
-          nh += 1
-        }
-      }
-      $~ deep s64 = 0
-      * k 1 nh {
-        deep -= h[k - 1].sgn
-        ? deep > 1 {
-          $ v f64 = (f64(deep - 1) * (h[k].t - h[k - 1].t)) * (sx * sy)
-          m[0] += v
-          m[1] += v * x
-          m[2] += v * y
-          m[3] += v * ((h[k].t + h[k - 1].t) / 2.0)
-        }
+@ ds_lower (c *u8, a %DsHit, e %DsHit) b {
+  ^ a.t < e.t
+}
+
+; -1 for the volume of a piece built inside out, else 1
+@ ds_sign (x f64) f64 {
+  ^ 1.0 - (2.0 * f64(s64(x < 0.0)))
+}
+
+; space that several pieces of clump i share was counted once for each: take the surplus out of m, measured
+; along a grid of upright lines
+@ ds_share (d *%Ds, i s64, m *f64) v {
+  $ o *%DsClump = d.clumps.p + i
+  $ dx f64 = (o.b[3] - o.b[0]) / 200.0
+  $ dy f64 = (o.b[4] - o.b[1]) / 200.0
+  * n 0 40000 {
+    $ x f64 = o.b[0] + ((f64(n / 200) + 0.5) * dx)
+    $ y f64 = o.b[1] + ((f64(n % 200) + 0.5) * dy)
+    d.hits.n = 0
+    ds_line(d, d.all, x, y, -DS_FAR)
+    sort(&d.hits, @ds_lower, *u8(0))
+    $~ layers f64 = 0.0
+    $~ was f64 = 0.0
+    * k 0 d.hits.n {
+      $ h *%DsHit = d.hits.p + k
+      $ p *%DsPiece = d.pieces.p + h.piece
+      ? p.closed && (p.clump == i) {
+        $ extra f64 = (fmax(layers - 1.0, 0.0) * (h.t - was)) * (dx * dy)
+        m[0] -= extra * x
+        m[1] -= extra * y
+        m[2] -= extra * ((h.t + was) / 2.0)
+        m[3] -= extra
+        layers -= h.sgn * ds_sign(p.m[3])
+        was = h.t
       }
     }
   }
 }
 
-; does body i stand, with its floor points as they are and all of it the same solid material?
+; does clump i stand, with its floor points as they are and all of it the same solid material?
 @ ds_balance (d *%Ds, i s64) v {
-  $ o *%DsBody = d.bodies.p + i
-  $~ v f64 = 0.0
-  $~ m [3]f64
+  $ o *%DsClump = d.clumps.p + i
+  $~ m [4]f64
   * k 0 d.pieces.n {
     $ p *%DsPiece = d.pieces.p + k
-    ? p.body == i {
-      ? p.closed {
-        v += p.vol
-        m[0] += p.mx
-        m[1] += p.my
-        m[2] += p.mz
-      } : {
-        o.left += 1
+    ? (p.clump == i) && p.closed {
+      * a 0 4 {
+        m[a] += p.m[a] * ds_sign(p.m[3])
       }
     }
+    o.left += s64((p.clump == i) && !p.closed)
   }
-  $~ twice [4]f64
-  ds_shared_mass(d, i, &twice[0])
-  v -= twice[0]
-  ? v <= 1.0e-9 {
-    ^
-  }
-  o.com = 1
-  o.cx = (m[0] - twice[1]) / v
-  o.cy = (m[1] - twice[2]) / v
-  o.cz = (m[2] - twice[3]) / v
-  $~ way %DsPt
-  $~ h %Vec<%DsPt> = ds_feet(d, i, DS_FLAT)
-  o.flat = ds_margin(&h, o.cx, o.cy, &way)
-  vfree(&h)
-  h = ds_feet(d, i, DS_FLOOR)
-  o.margin = ds_margin(&h, o.cx, o.cy, &way)
-  o.ox = way.x
-  o.oy = way.y
-  o.pts = h.n
-  $~ q %Bbox = %Bbox{ x0: DS_FAR, y0: DS_FAR, z0: 0.0, x1: -DS_FAR, y1: -DS_FAR, z1: 0.0 }
-  * k 0 h.n {
-    q.x0 = fmin(q.x0, h.p[k].x)
-    q.y0 = fmin(q.y0, h.p[k].y)
-    q.x1 = fmax(q.x1, h.p[k].x)
-    q.y1 = fmax(q.y1, h.p[k].y)
-  }
-  o.w = q.x1 - q.x0
-  o.d = q.y1 - q.y0
-  vfree(&h)
+  ds_share(d, i, &m[0])
+  o.com = m[3] > 1.0e-9
+  o.c = [m[0] / m[3], m[1] / m[3], m[2] / m[3]]
+  o.flat = ds_margin(d, i, DS_FLAT)
+  o.margin = ds_margin(d, i, DS_FLOOR)
 }
 
 ; ---- measuring a model --------------------------------------------------------------
@@ -1527,989 +750,344 @@ $$ DS_WIDE s64 = 110        ; longest line of the lists
 @ ds_new (k *%Kiln) %Ds {
   $~ d %Ds
   d.k = k
-  d.topat = 1 << 60
-  d.st = *s64(new(1024 * 8))
-  $~ total s64 = 0
+  $~ point %DsTri
+  $~ node %DsNode
+  vpush(&d.tris, point)
+  vpush(&d.nodes, node)
   * i 0 k.parts.n {
-    total += k.parts.p[i].m.nt
-  }
-  d.tris = *%DsTri(new((total + 1) * #%DsTri))
-  * i 0 k.parts.n {
-    $ m *%Mesh = &k.parts.p[i].m
     $~ p %DsPart
-    p.box = mesh_bounds(m)
+    p.b = mesh_bounds(&k.parts.p[i].m)
+    vpush(&d.parts, p)
     $ was s64 = d.pieces.n
     ds_load(&d, i)
-    p.np = d.pieces.n - was
-    p.group = ds_group_of(&d, k.parts.p[i].name, &p)
-    vpush(&d.parts, p)
+    ds_join(&d, i, d.pieces.n - was)
   }
   ds_labels(&d)
-  d.up = *s64(new((d.pieces.n + 1) * 8))
   ? d.pieces.n == 0 {
     ^ d
   }
-  ; a tree over the pieces, whose leaves lead into the pieces' own trees
-  $ np s64 = d.pieces.n
-  $ ids *s32 = *s32(new(np * 4))
-  $ bx *f32 = *f32(new(np * 24))
-  d.box = d.pieces.p[0].box
-  * i 0 np {
-    $ p *%DsPiece = d.pieces.p + i
-    ids[i] = s32(i)
-    cp(*u8(bx + (i * 6)), *u8(d.nodes.p + p.root), 24)
-    d.box = ds_join(&d.box, &p.box)
-    $ g *%DsGroup = d.groups.p + ds_group(&d, i)
-    g.area += p.area
+  ; one more tree, over everything
+  $~ ids %Vec<s64> = vnew()
+  * i 1 (d.tris.n) {
+    vpush(&ids, i)
   }
-  d.topat = d.nodes.n
-  d.top = ds_grow(&d, ids, bx, 0, np, 1)
-  del(*u8(ids))
-  del(*u8(bx))
-  ds_letters(&d)
-  ds_find_pairs(&d)
-  ds_find_bodies(&d)
-  ds_find_meets(&d)
-  d.tol = 0.01 * fmax(d.box.x1 - d.box.x0, fmax(d.box.y1 - d.box.y0, d.box.z1 - d.box.z0))
+  d.all = ds_grow(&d, ids.p, 0, ids.n)
+  d.b = d.nodes.p[d.all].b
+  d.tol = 0.01 * fmax(d.b[3] - d.b[0], fmax(d.b[4] - d.b[1], d.b[5] - d.b[2]))
+  d.mid = (d.b[0] + d.b[3]) / 2.0
   d.same = ds_mirror(&d, 0.0, 1)
-  d.mid = (d.box.x0 + d.box.x1) / 2.0
-  d.same_mid = d.same
   ? fabs(d.mid) > d.tol {
     d.same_mid = ds_mirror(&d, d.mid, 0)
   }
-  $~ told s64 = 0
-  * i 0 d.bodies.n {
-    ? d.bodies.p[i].floor && (told < 6) {
-      ds_balance(&d, i)
-      told += 1
-    }
+  d.skip = d.pieces.n > (DS_MOST / 2)
+  ? !d.skip {
+    ds_find_pairs(&d)
   }
+  ? d.skip {
+    ^ d
+  }
+  ds_find_clumps(&d)
   ^ d
 }
 
-@ ds_free (d *%Ds) v {
-  del(*u8(d.tris))
-  del(*u8(d.st))
-  del(*u8(d.up))
-  vfree(&d.nodes)
-  vfree(&d.pieces)
-  vfree(&d.parts)
-  vfree(&d.groups)
-  vfree(&d.pairs)
-  vfree(&d.meets)
-  vfree(&d.bodies)
-  vfree(&d.hits)
-  vfree(&d.heap)
-}
-
-; the group for a part: parts with the same name and size share one
-@ ds_group_of (d *%Ds, name %Str, p *%DsPart) s64 {
-  $ w f64 = p.box.x1 - p.box.x0
-  $ e f64 = p.box.y1 - p.box.y0
-  $ h f64 = p.box.z1 - p.box.z0
-  * i 0 d.groups.n {
-    $ g *%DsGroup = d.groups.p + i
-    ? (g.label == name) && (fabs(g.w - w) < 0.05) && (fabs(g.d - e) < 0.05) && (fabs(g.h - h) < 0.05) {
-      g.n += 1
-      g.np += p.np
-      ^ i
+; put part i, of np pieces, in a group: parts with the same name and size share one
+@ ds_join (d *%Ds, i s64, np s64) v {
+  $ p *%DsPart = d.parts.p + i
+  $~ fresh %DsGroup
+  fresh.name = d.k.parts.p[i].name
+  fresh.size = [p.b.x1 - p.b.x0, p.b.y1 - p.b.y0, p.b.z1 - p.b.z0]
+  p.group = d.groups.n
+  * j 0 d.groups.n {
+    $ g *%DsGroup = d.groups.p + j
+    $ off f64 = fabs(g.size[0] - fresh.size[0]) + fabs(g.size[1] - fresh.size[1]) + fabs(g.size[2] - fresh.size[2])
+    ? (g.name == fresh.name) && (off < 0.05) {
+      p.group = min(p.group, j)
     }
   }
-  $~ g %DsGroup
-  g.label = name
-  g.n = 1
-  g.np = p.np
-  g.w = w
-  g.d = e
-  g.h = h
-  vpush(&d.groups, g)
-  ^ (d.groups.n - 1)
+  ? p.group == d.groups.n {
+    vpush(&d.groups, fresh)
+  }
+  $ g *%DsGroup = d.groups.p + p.group
+  g.n += 1
+  g.np += np
+  g.area += p.area
 }
 
 ; names for the text: groups that share a name but not a size get a number
 @ ds_labels (d *%Ds) v {
-  $~ out %Vec<%Str> = vnew()
   * i 0 d.groups.n {
-    $~ nth s64 = 0
+    $ g *%DsGroup = d.groups.p + i
+    $~ nth s64 = 1
     $~ all s64 = 0
     * j 0 d.groups.n {
-      ? d.groups.p[j].label == d.groups.p[i].label {
-        all += 1
-        ? j <= i {
-          nth += 1
-        }
-      }
+      $ same b = d.groups.p[j].name == g.name
+      all += s64(same)
+      nth += s64(same && (j < i))
     }
-    $~ t %Buf = bnew()
-    * c 0 min(d.groups.p[i].label.n, 48) {
-      $ x u8 = d.groups.p[i].label.p[c]
-      ? x < 32 {
-        bpc(&t, 32)
-      } : {
-        bpc(&t, x)
-      }
-    }
+    g.label = g.name
     ? all > 1 {
-      bps(&t, " #")
-      bpn(&t, nth)
-    }
-    vpush(&out, bstr(&t))
-  }
-  * i 0 d.groups.n {
-    d.groups.p[i].label = out.p[i]
-  }
-  vfree(&out)
-}
-
-; a letter for each group, the largest first: a capital from its name if one is free
-@ ds_letters (d *%Ds) v {
-  $~ used [256]b
-  * turn 0 62 {
-    $~ g *%DsGroup = *%DsGroup(0)
-    * i 0 d.groups.n {
-      $ e *%DsGroup = d.groups.p + i
-      ? (e.letter == 0) && ((g == *%DsGroup(0)) || (e.area > g.area)) {
-        g = e
-      }
-    }
-    ? g == *%DsGroup(0) {
-      ^
-    }
-    $~ pick s64 = 0
-    * low 0 2 {
-      * c 0 g.label.n {
-        $~ x s64 = s64(g.label.p[c]) & 223
-        ? (x < 65) || (x > 90) || (pick > 0) {
-          *>
-        }
-        x += low * 32
-        ? !used[x] {
-          pick = x
-        }
-      }
-    }
-    $ any %Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-    * c 0 any.n {
-      ? (pick == 0) && !used[s64(any.p[c])] {
-        pick = s64(any.p[c])
-      }
-    }
-    used[pick] = 1
-    g.letter = u8(pick)
-  }
-  * i 0 d.groups.n {
-    ? d.groups.p[i].letter == 0 {
-      d.groups.p[i].letter = `#
+      g.label = \fmt("{} #{}", g.name, nth)
     }
   }
 }
 
 ; ---- writing it down ------------------------------------------------------------------
 
-; a length for people: 0.4, 12.5, 830
-@ ds_len (o *%Buf, x f64) v {
+@ ds_len (x f64) %Str {
   ? fabs(x) < 0.05 {
-    bps(o, "0.0")
-  } : ? fabs(x) < 99.95 {
-    bpf(o, x, 1)
-  } : {
-    bpf(o, x, 0)
+    ^ "0.0"
   }
-}
-
-@ ds_len_s (x f64) %Str {
-  $~ o %Buf = bnew()
-  ds_len(&o, x)
-  ^ bstr(&o)
+  ? fabs(x) < 99.95 {
+    ^ \fmt("{.1}", x)
+  }
+  ^ \fmt("{.0}", x)
 }
 
 ; a small distance: two decimals below 1 mm, unless the last is a 0
 @ ds_mm (x f64) %Str {
   ? (x >= 0.995) || (x < 0.005) {
-    ^ ds_len_s(x)
+    ^ ds_len(x)
   }
-  $~ t %Str = \fmt("{.2}", x)
-  ? t.p[t.n - 1] == `0 {
-    t.n -= 1
-  }
-  ^ t
+  $ t %Str = \fmt("{.2}", x)
+  ^ ssub(t, 0, t.n - s64(t.p[t.n - 1] == `0))
 }
 
 ; "2.1" or "0.5 to 2.1"
 @ ds_span (lo f64, hi f64) %Str {
-  $ a %Str = ds_mm(lo)
-  $ c %Str = ds_mm(hi)
-  ? a == c {
-    ^ a
+  ? ds_mm(lo) == ds_mm(hi) {
+    ^ ds_mm(lo)
   }
-  ^ \fmt("{} to {}", a, c)
+  ^ \fmt("{} to {}", ds_mm(lo), ds_mm(hi))
 }
 
-; start a line: a tag in the first column
-@ ds_tag (o *%Buf, tag %Str) v {
-  bps(o, "  ")
-  bps(o, tag)
-  $ n s64 = tag.n
-  * i n 11 {
-    bpc(o, 32)
+; a share as a whole percentage. 100 means all of it and 0 none
+@ ds_pct (x f64) s64 {
+  ? (x <= 0.0) || (x > 0.99999) {
+    ^ (100 * s64(x > 0.0))
+  }
+  ^ max(1, min(99, s64((x * 100.0) + 0.5)))
+}
+
+; add words when a condition holds. A tab marks a place where a long line may be broken
+@ ds_say (o *%Buf, when b, words %Str) v {
+  ? when {
+    bps(o, words)
   }
 }
 
-; add some words, going to a new line first when they don't fit
-@ ds_put (o *%Buf, t %Str) v {
-  $~ at s64 = o.n
-  * (at > 0) && (o.p[max(at, 1) - 1] != `\n) {
-    at -= 1
+; the text with its long lines broken at tabs, and the other tabs taken out
+@ ds_wrap (t %Str) %Str {
+  $~ o %Buf = bnew()
+  $~ wide s64 = 0
+  $~ from s64 = 0
+  * i 0 t.n {
+    ? (t.p[i] != `\t) && (t.p[i] != `\n) {
+      *>
+    }
+    ? (wide + (i - from)) > DS_WIDE {
+      o.n -= s64(o.p[o.n - 1] == 32)
+      bps(&o, "\n               ")
+      wide = 15
+      from += s64(t.p[from] == 32)
+    }
+    bps(&o, ssub(t, from, i))
+    wide += i - from
+    from = i + 1
+    ? t.p[i] == `\n {
+      bpc(&o, `\n)
+      wide = 0
+    }
   }
-  ? ((o.n - at) + t.n) > DS_WIDE {
-    $~ skip s64 = 0
-    ? sstarts(t, ", ") {
-      bpc(o, `,)
-      skip = 1
-    }
-    ? t.p[skip] == 32 {
-      skip += 1
-    }
-    ? o.p[o.n - 1] == 32 {
-      o.n -= 1
-    }
-    bpc(o, `\n)
-    ds_tag(o, "")
-    bps(o, "  ")
-    bps(o, ssub(t, skip, t.n))
-    ^
-  }
-  bps(o, t)
+  ^ bstr(&o)
 }
 
-@ ds_text_parts (d *%Ds, o *%Buf, most s64) v {
-  * i 0 min(d.groups.n, most) {
+@ ds_text_parts (d *%Ds, o *%Buf) v {
+  * i 0 d.groups.n {
     $ g *%DsGroup = d.groups.p + i
-    ds_tag(o, "part")
+    bps(o, "  part       ")
     $ from s64 = o.n
     bps(o, g.label)
-    ? g.n > 1 {
-      bps(o, \fmt(" x{}", g.n))
-    }
+    ds_say(o, g.n > 1, \fmt(" x{}", g.n))
     bpc(o, 32)
     * (o.n - from) < 16 {
       bpc(o, 32)
     }
-    ds_put(o, \fmt("{} x {} x {} mm", ds_len_s(g.w), ds_len_s(g.d), ds_len_s(g.h)))
+    bps(o, \fmt("{} x {} x {} mm", ds_len(g.size[0]), ds_len(g.size[1]), ds_len(g.size[2])))
+    ds_say(o, g.n > 1, ", middles at (x y z)")
     $~ shown s64 = 0
     * j 0 d.parts.n {
-      $ p *%DsPart = d.parts.p + j
-      ? p.group != i {
+      ? d.parts.p[j].group != i {
         *>
       }
-      $ x %Str = ds_len_s((p.box.x0 + p.box.x1) / 2.0)
-      $ y %Str = ds_len_s((p.box.y0 + p.box.y1) / 2.0)
-      ? g.n == 1 {
-        ds_put(o, \fmt(", middle at x {} y {}, from z {} to {}", x, y, ds_len_s(p.box.z0), ds_len_s(p.box.z1)))
-        *>
-      }
+      $ c *%Bbox = &d.parts.p[j].b
+      $ x %Str = ds_len((c.x0 + c.x1) / 2.0)
+      $ y %Str = ds_len((c.y0 + c.y1) / 2.0)
       shown += 1
-      ? shown == 1 {
-        bps(o, ", middles at (x y z)")
-      }
-      ? shown <= 12 {
-        ds_put(o, \fmt(" ({} {} {})", x, y, ds_len_s((p.box.z0 + p.box.z1) / 2.0)))
-      }
+      ds_say(o, g.n == 1, \fmt(", \tmiddle at x {} y {}, from z {} to {}", x, y, ds_len(c.z0), ds_len(c.z1)))
+      ds_say(o, (g.n > 1) && (shown <= 12), \fmt("\t ({} {} {})", x, y, ds_len((c.z0 + c.z1) / 2.0)))
     }
-    ? shown > 12 {
-      ds_put(o, \fmt(" and {} more", shown - 12))
-    }
-    ? g.np > g.n {
-      ds_put(o, \fmt(", {} pieces", g.np))
-    }
+    ds_say(o, shown > 12, \fmt("\t and {} more", shown - 12))
+    ds_say(o, g.np > g.n, \fmt(", \t{} pieces", g.np))
     bpc(o, `\n)
   }
-  ? d.groups.n > most {
-    ds_tag(o, "part")
-    bps(o, \fmt("and {} more kinds of part\n", d.groups.n - most))
-  }
 }
 
-; how one group meets another, as words; first is for the first in a list. what: 0 overlaps, 1 touches, 2 a gap; "" when it is not that
-@ ds_meet_words (d *%Ds, m *%DsMeet, i s64, what s64, first b) %Str {
-  $~ e s64 = m.h
-  ? e == i {
-    e = m.g
-  }
-  $~ name %Str = d.groups.p[e].label
-  ? m.g == m.h {
-    name = "each other"
-  }
-  ? m.met == 0 {
-    ? what != 2 {
-      ^ ""
-    }
-    ^ \fmt("gap of {} mm to {}", ds_mm(m.gap), name)
-  }
-  $ over b = (m.hi >= DS_TOUCH) || m.open
-  ? (what == 2) || (over != (what == 0)) {
-    ^ ""
-  }
-  $~ o %Buf = bnew()
-  bps(&o, name)
-  ? m.twin {
-    bps(&o, " (they fill the same space: is one shape there twice?)")
-  } : ? m.hi >= DS_TOUCH {
-    bps(&o, " by ")
-    ? first {
-      bps(&o, "about ")
-    }
-    bps(&o, \fmt("{} mm", ds_span(m.lo, m.hi)))
-  }
-  ? m.open {
-    bps(&o, " (depth unknown: neither is closed)")
-  }
-  ? m.whole {
-    bps(&o, " (one is wholly inside the other)")
-  }
-  ; a few pieces that miss while the others meet are most likely a mistake
-  $~ who [2]s64 = [m.g, m.h]
-  * side 0 2 {
-    $ g *%DsGroup = d.groups.p + who[side]
-    ? (m.miss[side] > 0) && ((m.miss[side] * 2) <= g.np) && (m.g != m.h) {
-      bps(&o, \fmt(" (but a gap of up to {} mm at {} of the {} pieces of {})", ds_mm(m.far[side]), m.miss[side], g.np, g.label))
-    }
-  }
-  ^ bstr(&o)
-}
-
-@ ds_text_meets (d *%Ds, o *%Buf, most s64) v {
-  $~ lines s64 = 0
-  $~ cut b = 0
+@ ds_text_meets (d *%Ds, o *%Buf) v {
+  $~ verbs [3]%Str = ["overlaps \t", "touches \t", ""]
   * i 0 d.groups.n {
-    $~ any b = 0
+    $~ join %Str = \fmt("  meets      {}: \t", d.groups.p[i].label)
     * what 0 3 {
-      $~ first b = 1
+      $~ verb %Str = verbs[what]
+      $~ about %Str = "about "
       * j 0 d.meets.n {
         $ m *%DsMeet = d.meets.p + j
-        ? m.g != i {
+        ? (m.g != i) || (m.what != what) {
           *>
         }
-        $ w %Str = ds_meet_words(d, m, i, what, first)
-        ? w.n == 0 {
-          *>
-        }
-        ? lines >= most {
-          cut = 1
-          *>
-        }
-        ? !any {
-          ds_tag(o, "meets")
-          bps(o, d.groups.p[i].label)
-          bps(o, ": ")
-        } : ? first {
-          bps(o, "; ")
-        } : {
-          bps(o, ", ")
-        }
-        ? first && (what == 0) {
-          ds_put(o, "overlaps ")
-        }
-        ? first && (what == 1) {
-          ds_put(o, "touches ")
-        }
-        ds_put(o, w)
-        any = 1
-        first = 0
+        bps(o, join)
+        bps(o, verb)
+        ds_say(o, what == 2, \fmt("gap of {} mm to ", ds_mm(m.gap)))
+        ds_say(o, m.g != m.h, d.groups.p[m.h].label)
+        ds_say(o, m.g == m.h, "each other")
+        ds_say(o, (m.hi >= DS_TOUCH) && !m.twin, \fmt(" by {}{} mm", about, ds_span(m.lo, m.hi)))
+        ds_say(o, m.twin, " (they fill the same space: is one shape there twice?)")
+        ds_say(o, m.open, " (depth unknown: neither is closed)")
+        ds_say(o, m.whole, " (one is wholly inside the other)")
+        join = ", \t"
+        verb = ""
+        about = ""
+      }
+      ? join.p[0] == `, {
+        join = "; \t"
       }
     }
-    ? any {
-      bpc(o, `\n)
-      lines += 1
-    }
+    ds_say(o, join.p[0] == `;, "\n")
   }
-  ? (d.meets.n == 0) && (d.parts.n > 1) {
-    ds_tag(o, "meets")
-    bps(o, "no two parts come within 2 mm of each other\n")
-  }
-  ? cut {
-    ds_tag(o, "meets")
-    bps(o, "and more: the .txt file has them all\n")
-  }
+  ds_say(o, (d.meets.n == 0) && (d.parts.n > 1), "  meets      no two parts come within 2 mm of each other\n")
 }
 
-; what a body is made of: up to four names. only is set to the group when there is just one
-@ ds_names (d *%Ds, body s64, only *s64) %Str {
-  $~ o %Buf = bnew()
-  $~ kinds s64 = 0
-  $ n *s64 = *s64(new((d.groups.n + 1) * 8))
-  set(*u8(n), 0, (d.groups.n + 1) * 8)
-  * i 0 d.pieces.n {
-    ? d.pieces.p[i].body == body {
-      $ g s64 = ds_group(d, i)
-      n[g] += 1
-    }
-  }
-  only[0] = -1
-  * i 0 d.groups.n {
-    ? n[i] == 0 {
+@ ds_text_floating (d *%Ds, o *%Buf) v {
+  * i 0 d.clumps.n {
+    $ e *%DsClump = d.clumps.p + i
+    ? e.floor {
       *>
     }
-    kinds += 1
-    only[0] = i
-    ? kinds > 4 {
-      *>
-    }
-    ? kinds > 1 {
-      bps(&o, ", ")
-    }
-    $ g *%DsGroup = d.groups.p + i
-    ? n[i] == g.np {
-      bps(&o, g.label)
-    } : ? g.np == g.n {
-      bps(&o, \fmt("{} of the {} {} parts", n[i], g.n, g.label))
-    } : {
-      bps(&o, \fmt("{} of the {} pieces of {}", n[i], g.np, g.label))
-    }
-  }
-  del(*u8(n))
-  ? kinds > 1 {
-    only[0] = -1
-  }
-  ? kinds > 4 {
-    bps(&o, \fmt(" and {} more", kinds - 4))
-  }
-  ^ bstr(&o)
-}
-
-@ ds_text_floating (d *%Ds, o *%Buf, most s64) v {
-  $~ lines s64 = 0
-  $~ float s64 = 0
-  $~ stand s64 = 0
-  $ only *s64 = *s64(new((d.bodies.n + 1) * 8))
-  $~ names %Vec<%Str> = vnew()
-  * i 0 d.bodies.n {
-    ? d.bodies.p[i].floor {
-      stand += 1
-    } : {
-      float += 1
-    }
-    only[i] = -1
-    ? (i < 400) || !d.bodies.p[i].floor {
-      vpush(&names, ds_names(d, i, only + i))
-    } : {
-      vpush(&names, "")
-    }
-  }
-  * i 0 d.bodies.n {
-    $ e *%DsBody = d.bodies.p + i
-    ? e.floor || (e.near < 0) {
-      *>
-    }
-    $ to s64 = ds_group(d, e.near)
     ; pieces of one part that float beside the same neighbor share a line
+    $ to s64 = ds_group(d, e.near)
+    $~ name %Str = e.name
     $~ n s64 = 0
+    $~ first s64 = i
     $~ lo f64 = e.gap
     $~ hi f64 = e.gap
-    $~ told b = 0
-    ? only[i] >= 0 {
-      * j 0 d.bodies.n {
-        $ f *%DsBody = d.bodies.p + j
-        ? (!f.floor) && (f.near >= 0) && (only[j] == only[i]) && (ds_group(d, f.near) == to) {
-          ? j < i {
-            told = 1
-          }
-          n += 1
-          lo = fmin(lo, f.gap)
-          hi = fmax(hi, f.gap)
-        }
+    * j 0 d.clumps.n {
+      $ f *%DsClump = d.clumps.p + j
+      ? (!f.floor) && (f.only >= 0) && (f.only == e.only) && (ds_group(d, f.near) == to) {
+        n += 1
+        first = min(first, j)
+        lo = fmin(lo, f.gap)
+        hi = fmax(hi, f.gap)
       }
     }
-    ? told {
+    ? first < i {
       *>
     }
-    lines += 1
-    ? lines > most {
-      *>
-    }
-    bps(o, "  FLOATING: ")
     ? n > 1 {
-      bps(o, \fmt("{} pieces of {}", n, d.groups.p[only[i]].label))
-    } : {
-      bps(o, names.p[i])
-      ? only[i] < 0 {
-        bps(o, " (joined together)")
-      }
+      name = \fmt("{} pieces of {}", n, d.groups.p[e.only].label)
     }
-    $~ near %Str = d.groups.p[to].label
-    ? only[i] == to {
-      near = "another of the same"
-    }
-    bps(o, \fmt(", nearest is {}, {} mm away", near, ds_span(lo, hi)))
-    ? !d.bodies.p[d.pieces.p[e.near].body].floor {
-      bps(o, " (it floats too)")
-    }
-    ? n <= 1 {
-      $~ q %Bbox = %Bbox{ x0: DS_FAR, y0: DS_FAR, z0: DS_FAR, x1: -DS_FAR, y1: -DS_FAR, z1: -DS_FAR }
-      * j 0 d.pieces.n {
-        ? d.pieces.p[j].body == i {
-          q = ds_join(&q, &d.pieces.p[j].box)
-        }
-      }
-      ds_put(o, \fmt(". Middle at ({} {} {}),", ds_len_s((q.x0 + q.x1) / 2.0), ds_len_s((q.y0 + q.y1) / 2.0), ds_len_s((q.z0 + q.z1) / 2.0)))
-      ds_put(o, \fmt(" {} mm above the floor", ds_mm(e.z0 - d.box.z0)))
+    bps(o, \fmt("  FLOATING: {}", name))
+    ds_say(o, e.only < 0, " (joined together)")
+    ds_say(o, e.only != to, \fmt(", nearest is {}", d.groups.p[to].label))
+    ds_say(o, e.only == to, ", nearest is another of the same")
+    bps(o, \fmt(", {} mm away", ds_span(lo, hi)))
+    ds_say(o, !d.clumps.p[d.pieces.p[e.near].clump].floor, " (it floats too)")
+    ? n < 2 {
+      bps(o, \fmt(".\t Middle at ({} {} {}),", ds_len((e.b[0] + e.b[3]) / 2.0), ds_len((e.b[1] + e.b[4]) / 2.0), ds_len((e.b[2] + e.b[5]) / 2.0)))
+      bps(o, \fmt("\t {} mm above the floor", ds_mm(e.b[2] - d.b[2])))
     }
     bpc(o, `\n)
   }
-  ? lines > most {
-    bps(o, \fmt("  FLOATING: and {} more\n", lines - most))
-  }
-  ? float == 0 {
-    ds_tag(o, "floating")
-    bps(o, "nothing: every piece is joined, directly or through others, to one on the floor\n")
-  }
-  ? stand > 1 {
-    ds_tag(o, "separate")
-    ds_put(o, \fmt("{} things stand on the floor without meeting: ", stand))
+  ds_say(o, d.stand == d.clumps.n, "  floating   nothing: every piece is joined, directly or through others, to one on the floor\n")
+  ? d.stand > 1 {
+    bps(o, \fmt("  separate   {} things stand on the floor without meeting: \t", d.stand))
     $~ shown s64 = 0
-    * i 0 d.bodies.n {
-      $ e *%DsBody = d.bodies.p + i
-      ? e.floor && (shown < 6) {
-        ? shown > 0 {
-          bps(o, "; ")
-        }
-        ds_put(o, names.p[i])
-        ? e.near >= 0 {
-          ds_put(o, \fmt(" ({} mm from {})", ds_mm(e.gap), d.groups.p[ds_group(d, e.near)].label))
-        }
+    * i 0 d.clumps.n {
+      $ e *%DsClump = d.clumps.p + i
+      ? e.floor && (shown < DS_THINGS) {
+        ds_say(o, shown > 0, "; \t")
+        bps(o, \fmt("{}\t ({} mm from {})", e.name, ds_mm(e.gap), d.groups.p[ds_group(d, e.near)].label))
         shown += 1
       }
     }
     bpc(o, `\n)
   }
-  del(*u8(only))
-  vfree(&names)
-}
-
-; a share as a whole percentage. 100 is kept for all of it, 0 for none
-@ ds_pct (x f64) s64 {
-  ? x > 0.99999 {
-    ^ 100
-  }
-  ? x <= 0.0 {
-    ^ 0
-  }
-  ^ max(1, min(99, s64((x * 100.0) + 0.5)))
 }
 
 @ ds_text_mirror (d *%Ds, o *%Buf) v {
-  ds_tag(o, "left-right")
-  ds_put(o, \fmt("{}% of the surface has a match within {} mm when mirrored at x = 0", ds_pct(d.same), ds_mm(d.tol)))
-  ? d.same < 0.99999 {
-    $~ told *s64 = *s64(new((d.groups.n + 1) * 8))
-    set(*u8(told), 0, (d.groups.n + 1) * 8)
-    * turn 0 3 {
-      $~ m s64 = -1
-      * i 0 d.groups.n {
-        ? (told[i] == 0) && (d.groups.p[i].off > 0.0) && ((m < 0) || (d.groups.p[i].off > d.groups.p[max(m, 0)].off)) {
-          m = i
-        }
-      }
-      ? m >= 0 {
-        told[m] = 1
-        $ g *%DsGroup = d.groups.p + m
-        ? turn == 0 {
-          ds_put(o, ". No match: ")
-        } : {
-          bps(o, ", ")
-        }
-        ds_put(o, \fmt("{}% of {}", ds_pct(g.off / g.area), g.label))
+  bps(o, \fmt("  left-right {}% of the surface has a match within {} mm when mirrored at x = 0", ds_pct(d.same), ds_mm(d.tol)))
+  ; the three groups with the most area that has no match
+  $~ join %Str = ".\t No match: \t"
+  * turn 0 3 {
+    $~ m *%DsGroup = d.groups.p
+    * i 0 d.groups.n {
+      ? d.groups.p[i].off > m.off {
+        m = d.groups.p + i
       }
     }
-    del(*u8(told))
+    ds_say(o, m.off > 0.0, \fmt("{}{}% of {}", join, ds_pct(m.off / m.area), m.label))
+    m.off = 0.0
+    join = ", \t"
   }
   bpc(o, `\n)
-  ? fabs(d.mid) > d.tol {
-    ds_tag(o, "")
-    bps(o, \fmt("the model is not centered: its middle is at x = {}, and mirrored there {}% matches\n", ds_len_s(d.mid), ds_pct(d.same_mid)))
-  }
+  ds_say(o, fabs(d.mid) > d.tol, \fmt("             the model is not centered: its middle is at x = {}, and mirrored there {}% matches\n", ds_len(d.mid), ds_pct(d.same_mid)))
 }
 
-; a direction on the floor, in words
-@ ds_way (x f64, y f64) %Str {
-  $~ a %Str = "right (+X)"
-  ? x < 0.0 {
-    a = "left (-X)"
-  }
-  $~ c %Str = "back (+Y)"
-  ? y < 0.0 {
-    c = "front (-Y)"
-  }
-  ? fabs(x) < (0.4142 * fabs(y)) {
-    ^ c
-  }
-  ? fabs(y) < (0.4142 * fabs(x)) {
-    ^ a
-  }
-  ^ \fmt("{} {} ({} {})", ssub(c, 0, sidx(c, 32)), ssub(a, 0, sidx(a, 32)), ssub(c, c.n - 3, c.n - 1), ssub(a, a.n - 3, a.n - 1))
-}
+$ ds_ways [8]%Str = ["right (+X)", "back right (+Y +X)", "back (+Y)", "back left (+Y -X)", "left (-X)", "front left (-Y -X)", "front (-Y)", "front right (-Y +X)"]
 
 @ ds_text_balance (d *%Ds, o *%Buf) v {
-  $~ stand s64 = 0
-  * i 0 d.bodies.n {
-    ? d.bodies.p[i].floor {
-      stand += 1
-    }
-  }
   $~ told s64 = 0
-  * i 0 d.bodies.n {
-    $ e *%DsBody = d.bodies.p + i
-    ? (!e.floor) || (told >= 6) {
+  * i 0 d.clumps.n {
+    $ e *%DsClump = d.clumps.p + i
+    ? (!e.floor) || (told == DS_THINGS) {
       *>
     }
     told += 1
-    ds_tag(o, "balance")
-    ? stand > 1 {
-      $~ only s64 = 0
-      ds_put(o, \fmt("{}: ", ds_names(d, i, &only)))
-    }
+    bps(o, "  balance    ")
+    ds_say(o, d.stand > 1, \fmt("{}: \t", e.name))
     ? !e.com {
       bps(o, "unknown, because no part of it is closed\n")
       *>
     }
-    $ h f64 = fmax(e.cz - e.z0, 1.0e-9)
-    ? e.margin > 0.05 {
-      ds_put(o, \fmt("stands. Smallest margin {} mm, toward the {};", ds_mm(e.margin), ds_way(e.ox, e.oy)))
-      ds_put(o, \fmt(" it tips there at {.0} degrees", ds_atan(e.margin / h)))
-      ? e.flat < (0.5 * e.margin) {
-        ds_put(o, ". The bottom is rounded or uneven, so it may rock")
-      }
-    } : ? e.margin > -0.05 {
-      ds_put(o, "just at the point of tipping: the center of mass is right over the edge of what it rests on")
-    } : {
-      ds_put(o, \fmt("tips toward the {}: the center of mass is {} mm past what it rests on", ds_way(e.ox, e.oy), ds_mm(0.0 - e.margin)))
+    $ way %Str = ds_ways[s64((e.way + 382.5) / 45.0) % 8]
+    $~ deg s64 = 0
+    * (deg < 90) && ((tan(((f64(deg) + 0.5) * M_PI) / 180.0) * (e.c[2] - e.b[2])) <= e.margin) {
+      deg += 1
     }
-    bpc(o, `\n)
-    ds_tag(o, "")
-    ds_put(o, \fmt("center of mass (all one solid material) at x {} y {} z {},", ds_len_s(e.cx), ds_len_s(e.cy), ds_len_s(e.cz)))
-    ds_put(o, \fmt(" resting on an area {} x {} mm", ds_len_s(e.w), ds_len_s(e.d)))
-    ? e.left > 0 {
-      ds_put(o, \fmt(", leaving out pieces that are not closed: {}", e.left))
-    }
+    ds_say(o, e.margin > 0.05, \fmt("stands. Smallest margin {} mm, toward the {};\t it tips there at {} degrees", ds_mm(e.margin), way, deg))
+    ds_say(o, (e.margin > 0.05) && (e.flat < (0.5 * e.margin)), ".\t The bottom is rounded or uneven, so it may rock")
+    ds_say(o, fabs(e.margin) <= 0.05, "just at the point of tipping: the center of mass is right over the edge of what it rests on")
+    ds_say(o, e.margin < -0.05, \fmt("tips toward the {}: the center of mass is {} mm past what it rests on", way, ds_mm(-e.margin)))
+    bps(o, \fmt("\n             center of mass (all one solid material) at x {} y {} z {},", ds_len(e.c[0]), ds_len(e.c[1]), ds_len(e.c[2])))
+    bps(o, \fmt("\t resting on an area {} x {} mm", ds_len(e.w), ds_len(e.d)))
+    ds_say(o, e.left > 0, \fmt(", \tleaving out pieces that are not closed: {}", e.left))
     bpc(o, `\n)
   }
-  ? stand > told {
-    ds_tag(o, "")
-    bps(o, \fmt("and {} more things on the floor, not worked out\n", stand - told))
-  }
+  ds_say(o, d.stand > told, \fmt("             and {} more things on the floor, not worked out\n", d.stand - told))
 }
 
-; ---- outlines and slices -----------------------------------------------------------------
-
-; fill in a grid of group numbers, -1 for empty, as seen from the front (side 0) or the right (side 1).
-; A cell is filled when any of 15 lines through it meets the model; the part most of them meet first wins.
-@ ds_look (d *%Ds, side s64, cols s64, rows s64, cw f64, ch f64, out *s64) v {
-  $~ mid f64 = (d.box.x0 + d.box.x1) / 2.0
-  ? side == 1 {
-    mid = (d.box.y0 + d.box.y1) / 2.0
-  }
-  * r 0 rows {
-    * c 0 cols {
-      $~ who [15]s64
-      $~ votes [15]s64
-      $~ n s64 = 0
-      * s 0 15 {
-        $ u f64 = mid + (((f64(c) + ((f64(s % 3) + 0.5) / 3.0)) - (f64(cols) / 2.0)) * cw)
-        $ z f64 = d.box.z0 + ((f64((rows - 1) - r) + ((f64(s / 3) + 0.5) / 5.0)) * ch)
-        ? side == 0 {
-          ds_line(d, d.top, 1, z, u, 0.0 - DS_FAR)
-        } : {
-          ds_line(d, d.top, 0, u, z, 0.0 - DS_FAR)
-        }
-        ? d.hits.n == 0 {
-          *>
-        }
-        $~ e %DsHit = d.hits.p[0]
-        * k 1 d.hits.n {
-          $ f *%DsHit = d.hits.p + k
-          ? ((side == 0) && (f.t < e.t)) || ((side == 1) && (f.t > e.t)) {
-            e = f'
-          }
-        }
-        $ g s64 = ds_group(d, e.piece)
-        $~ k s64 = 0
-        * (k < n) && (who[min(k, 14)] != g) {
-          k += 1
-        }
-        ? k == n {
-          who[n] = g
-          n += 1
-        }
-        votes[k] += 1
-      }
-      $~ best s64 = 0
-      * k 1 n {
-        ? votes[k] > votes[best] {
-          best = k
-        }
-      }
-      out[(r * cols) + c] = -1
-      ? n > 0 {
-        out[(r * cols) + c] = who[best]
-      }
-    }
-  }
-}
-
-@ ds_cell (d *%Ds, o *%Buf, g s64, seen *s64) v {
-  ? g < 0 {
-    bpc(o, `.)
-    ^
-  }
-  bpc(o, d.groups.p[g].letter)
-  seen[g] = 1
-}
-
-; the start of a grid row: a height or a place, on every fourth row
-@ ds_ruler (o *%Buf, axis %Str, r s64, x f64) v {
-  ? (r % 4) != 0 {
-    bps(o, "           ")
-    ^
-  }
-  $~ t %Buf = bnew()
-  bps(&t, axis)
-  bpc(&t, 32)
-  bpf(&t, x, 0)
-  $ n s64 = t.n
-  * i n 9 {
-    bpc(o, 32)
-  }
-  bps(o, bstr(&t))
-  bps(o, "  ")
-  bfree(&t)
-}
-
-@ ds_key_line (d *%Ds, o *%Buf, seen *s64) v {
-  ds_tag(o, "key")
-  $~ n s64 = 0
-  $~ hash b = 0
-  * i 0 d.groups.n {
-    ? (seen[i] == 0) || (d.groups.p[i].letter == `#) {
-      hash = hash || (seen[i] == 1)
-      *>
-    }
-    $~ t %Buf = bnew()
-    ? n > 0 {
-      bps(o, ", ")
-    }
-    bpc(&t, d.groups.p[i].letter)
-    bpc(&t, 32)
-    bps(&t, d.groups.p[i].label)
-    ds_put(o, bstr(&t))
-    n += 1
-  }
-  ? hash {
-    ds_put(o, ", # other parts")
-  }
-  bpc(o, `\n)
-}
-
-; both outlines side by side, at most `wide` cells across and `tall` cells high
-@ ds_text_outline (d *%Ds, o *%Buf, wide s64, tall s64, seen *s64) v {
-  $ dx f64 = d.box.x1 - d.box.x0
-  $ dy f64 = d.box.y1 - d.box.y0
-  $ dz f64 = fmax(d.box.z1 - d.box.z0, 1.0e-6)
-  $~ cw f64 = fmax(dx, dy) / f64(wide)
-  ? (dz / (2.0 * cw)) > f64(tall) {
-    cw = dz / f64(tall * 2)
-  }
-  $ ch f64 = 2.0 * cw
-  $ rows s64 = max(1, min(tall, s64(ceil((dz / ch) - 0.001))))
-  $ nx s64 = max(1, s64(ceil((dx / cw) - 0.001)))
-  $ ny s64 = max(1, s64(ceil((dy / cw) - 0.001)))
-  $ front *s64 = *s64(new((rows * nx) * 8))
-  $ right *s64 = *s64(new((rows * ny) * 8))
-  ds_look(d, 0, nx, rows, cw, ch, front)
-  ds_look(d, 1, ny, rows, cw, ch, right)
-  ds_tag(o, "outline")
-  bps(o, \fmt("a letter is {.1} mm wide and {.1} mm tall, and shows the nearest part there\n", cw, ch))
-  $~ head %Buf = bnew()
-  bps(&head, "           front, +X right")
-  * head.n < (15 + nx) {
-    bpc(&head, 32)
-  }
-  bps(o, bstr(&head))
-  bps(o, "side from +X, front at left\n")
-  bfree(&head)
-  * r 0 rows {
-    ds_ruler(o, "z", r, d.box.z0 + ((f64((rows - 1) - r) + 0.5) * ch))
-    * c 0 nx {
-      ds_cell(d, o, front[(r * nx) + c], seen)
-    }
-    * c nx 15 {
-      bpc(o, 32)
-    }
-    bps(o, "    ")
-    * c 0 ny {
-      ds_cell(d, o, right[(r * ny) + c], seen)
-    }
-    bpc(o, `\n)
-  }
-  del(*u8(front))
-  del(*u8(right))
-}
-
-; where the level z cuts the surface: calls it only a cut when corners lie on both sides. Returns the
-; box of the cut (x1 < x0 when there is none); with a grid, marks the cells the cut line runs through
-@ ds_cut (d *%Ds, z f64, grid *s64, cols s64, rows s64, cw f64) %Bbox {
-  $~ q %Bbox = %Bbox{ x0: DS_FAR, y0: DS_FAR, z0: z, x1: -DS_FAR, y1: -DS_FAR, z1: z }
-  $ mx f64 = (d.box.x0 + d.box.x1) / 2.0
-  $ my f64 = (d.box.y0 + d.box.y1) / 2.0
-  * t 0 d.nt {
-    $ v *f32 = &d.tris[t].v[0]
-    $~ n s64 = 0
-    $~ p [6]f64
-    * c 0 3 {
-      $ e s64 = ((c + 1) % 3) * 3
-      $ za f64 = f64(v[(c * 3) + 2])
-      $ zb f64 = f64(v[e + 2])
-      ? (za > z) != (zb > z) {
-        $ s f64 = (z - za) / (zb - za)
-        p[n * 2] = f64(v[c * 3]) + (s * (f64(v[e]) - f64(v[c * 3])))
-        p[(n * 2) + 1] = f64(v[(c * 3) + 1]) + (s * (f64(v[e + 1]) - f64(v[(c * 3) + 1])))
-        n += 1
-      }
-    }
-    ? n < 2 {
-      *>
-    }
-    q.x0 = fmin(q.x0, fmin(p[0], p[2]))
-    q.x1 = fmax(q.x1, fmax(p[0], p[2]))
-    q.y0 = fmin(q.y0, fmin(p[1], p[3]))
-    q.y1 = fmax(q.y1, fmax(p[1], p[3]))
-    ? grid == *s64(0) {
-      *>
-    }
-    $ g s64 = ds_group(d, s64(d.tris[t].piece))
-    $ steps s64 = 1 + s64((fabs(p[2] - p[0]) + fabs(p[3] - p[1])) / (cw / 4.0))
-    * k 0 (steps + 1) {
-      $ s f64 = f64(k) / f64(steps)
-      $ x f64 = p[0] + (s * (p[2] - p[0]))
-      $ y f64 = p[1] + (s * (p[3] - p[1]))
-      $ c s64 = max(0, min(cols - 1, s64(floor(((x - mx) / cw) + (f64(cols) / 2.0)))))
-      $ r s64 = max(0, min(rows - 1, s64(floor((f64(rows) / 2.0) - ((y - my) / (2.0 * cw))))))
-      ? grid[(r * cols) + c] < 0 {
-        grid[(r * cols) + c] = g
-      }
-    }
-  }
-  ^ q
-}
-
-; fill the inside of a slice: each empty cell whose middle is in a closed piece gets the smallest such piece
-@ ds_fill (d *%Ds, z f64, grid *s64, cols s64, rows s64, cw f64) v {
-  $ mx f64 = (d.box.x0 + d.box.x1) / 2.0
-  $ my f64 = (d.box.y0 + d.box.y1) / 2.0
-  * r 0 rows {
-    * c 0 cols {
-      $ x f64 = mx + (((f64(c) + 0.5) - (f64(cols) / 2.0)) * cw)
-      $ y f64 = my + (((f64(rows) / 2.0) - (f64(r) + 0.5)) * (2.0 * cw))
-      ds_line(d, d.top, 2, x, y, z)
-      $~ best s64 = -1
-      * i 0 d.hits.n {
-        $ p s64 = d.hits.p[i].piece
-        $~ w s64 = 0
-        * j 0 d.hits.n {
-          ? d.hits.p[j].piece == p {
-            w += d.hits.p[j].sgn
-          }
-        }
-        ? (w != 0) && d.pieces.p[p].closed && ((best < 0) || (d.pieces.p[p].vol < d.pieces.p[max(best, 0)].vol)) {
-          best = p
-        }
-      }
-      ? best >= 0 {
-        grid[(r * cols) + c] = ds_group(d, best)
-      }
-    }
-  }
-}
-
-@ ds_text_slices (d *%Ds, o *%Buf, full b, seen *s64) v {
-  $ cw f64 = fmax(fmax(d.box.x1 - d.box.x0, d.box.y1 - d.box.y0), 1.0e-6) / 40.0
-  $ cols s64 = max(1, s64(ceil(((d.box.x1 - d.box.x0) / cw) - 0.001)))
-  $ rows s64 = max(1, s64(ceil(((d.box.y1 - d.box.y0) / (2.0 * cw)) - 0.001)))
-  $ grid *s64 = *s64(new((cols * rows) * 8))
-  ? !full {
-    ds_tag(o, "slices")
-  }
-  * i 0 3 {
-    $ z f64 = d.box.z0 + (((d.box.z1 - d.box.z0) * f64(3 - i)) / 4.0)
-    * c 0 (cols * rows) {
-      grid[c] = -1
-    }
-    $~ g *s64 = *s64(0)
-    ? full {
-      g = grid
-    }
-    $ q %Bbox = ds_cut(d, z, g, cols, rows, cw)
-    $~ size %Str = "nothing there"
-    ? q.x1 >= q.x0 {
-      size = \fmt("{} x {} mm", ds_len_s(q.x1 - q.x0), ds_len_s(q.y1 - q.y0))
-    }
-    ? !full {
-      ? i > 0 {
-        bps(o, "; ")
-      }
-      ds_put(o, \fmt("at z {}: {}", ds_len_s(z), size))
-      *>
-    }
-    ds_tag(o, "slice")
-    bps(o, \fmt("at z {}: {}, seen from above, back at the top\n", ds_len_s(z), size))
-    ds_fill(d, z, grid, cols, rows, cw)
-    * r 0 rows {
-      ds_ruler(o, "y", r, ((d.box.y0 + d.box.y1) / 2.0) + (((f64(rows) / 2.0) - (f64(r) + 0.5)) * (2.0 * cw)))
-      * c 0 cols {
-        ds_cell(d, o, grid[(r * cols) + c], seen)
-      }
-      bpc(o, `\n)
-    }
-  }
-  ? !full {
-    bpc(o, `\n)
-  }
-  del(*u8(grid))
-}
-
-@ ds_text (d *%Ds, name %Str, full b) %Str {
+@ ds_text (d *%Ds) %Str {
   $~ o %Buf = bnew()
-  $~ most s64 = 24
-  ? full {
-    most = 1000
-    bps(&o, \fmt("{}: {} x {} x {} mm, {} parts\n", name, ds_len_s(d.box.x1 - d.box.x0), ds_len_s(d.box.y1 - d.box.y0), ds_len_s(d.box.z1 - d.box.z0), d.parts.n))
-    bps(&o, "Millimeters. +X is right, -Y is the front, +Z is up. GUIDE.md says how to read this.\n\n")
+  $ any b = d.pieces.n > 0
+  ds_text_parts(d, &o)
+  ds_say(&o, d.skip, "  skipped    too many pieces to work out how they meet, what floats and the balance\n")
+  ? any && !d.skip {
+    ds_text_meets(d, &o)
+    ds_text_floating(d, &o)
   }
-  ds_text_parts(d, &o, most)
-  ? d.pieces.n == 0 {
-    ^ bstr(&o)
+  ? any {
+    ds_text_mirror(d, &o)
   }
-  ds_text_meets(d, &o, most)
-  $~ lines s64 = 12
-  ? full {
-    lines = 200
+  ? any && !d.skip {
+    ds_text_balance(d, &o)
   }
-  ds_text_floating(d, &o, lines)
-  ? d.loose {
-    ds_tag(&o, "note")
-    bps(&o, \fmt("a part with more than {} loose pieces was taken as one piece\n", DS_LOOSE))
-  }
-  ds_text_mirror(d, &o)
-  ds_text_balance(d, &o)
-  $ seen *s64 = *s64(new((d.groups.n + 1) * 8))
-  set(*u8(seen), 0, (d.groups.n + 1) * 8)
-  ? full {
-    ds_text_outline(d, &o, 40, 60, seen)
-    ds_text_slices(d, &o, 1, seen)
-  } : {
-    ds_text_slices(d, &o, 0, seen)
-    ds_text_outline(d, &o, 40, 18, seen)
-  }
-  ds_key_line(d, &o, seen)
-  del(*u8(seen))
-  ^ bstr(&o)
+  ^ ds_wrap(bstr(&o))
 }

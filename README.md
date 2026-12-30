@@ -31,11 +31,10 @@ cd kiln
 
 The first run also builds the VIBE compiler and the `kiln` command, so it takes a little longer.
 
-You'll get three files in the `out` folder:
+It prints a description of the mug in words, and you'll get two files in the `out` folder:
 
 - `mug.glb` is the model.
 - `mug-sheet.png` is the sheet of pictures.
-- `mug.txt` is the description.
 
 If VIBE is somewhere else, set `KILN_VIBEC` to the full path of its `vibec` file.
 
@@ -88,7 +87,7 @@ Read a program before you run it, as you would any script from the internet. Kil
 
 ## The description
 
-Not every AI can see pictures, so each build also says in words what it made: the size and place of each part, which parts overlap, touch or miss each other and by how many millimeters, how well left matches right, and whether the model would stand or tip over. It also draws the front and side outlines in letters. These lines are from the lantern:
+Not every AI can see pictures, so each build also says in words what it made: the size and place of each part, which parts overlap, touch or miss each other and by how many millimeters, how well left matches right, and whether the model would stand or tip over. These lines are from the lantern:
 
 ```text
   meets      dish: overlaps candle by about 2.0 mm

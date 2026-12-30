@@ -26,7 +26,7 @@ cd kiln
 
 The two folders must sit next to each other: Kiln looks for the compiler in `../vibe`. If either folder is already there, use it. The first build also builds the compiler, which took about 20 seconds on the computers we tried.
 
-You should see `closed     3 of 3 parts` and three new files: `out/mug.glb` (the model), `out/mug-sheet.png` (the pictures) and `out/mug.txt` (the model described in words). Show the person the picture.
+You should see a description of the mug in words, then `closed     3 of 3 parts`, and two new files: `out/mug.glb` (the model) and `out/mug-sheet.png` (the pictures). Show the person the picture.
 
 ## 3. Make the model they asked for
 
@@ -43,7 +43,7 @@ You should see `closed     3 of 3 parts` and three new files: `out/mug.glb` (the
    - Are the edges softened, and do the colors and the shine suit the material?
 6. Expect several rounds. The examples took about ten each.
 
-If you can't open pictures, say so to the person. Work from the description instead: the build prints it, and `out/stool.txt` has more. [GUIDE.md](GUIDE.md#reading-the-description) explains each line. It doesn't cover color or shine, so ask them to look.
+If you can't open pictures, say so to the person. Work from the description the build prints instead. [GUIDE.md](GUIDE.md#reading-the-description) explains each line. It doesn't cover color or shine, so ask them to look.
 
 When you're done, give the person the picture and the path to the `.glb`, which opens in Blender. Tell them about anything that still looks off.
 
