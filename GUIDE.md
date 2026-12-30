@@ -1,6 +1,6 @@
 # Writing Kiln programs
 
-One page for an AI (or a person) that has to write a model. A Kiln program is a VIBE file with one function, `model`. Build it with `./kiln build name.vibe` (add `--large` for one big picture), look at `out/name-sheet.png`, fix one thing, and build again.
+One page for an AI (or a person) that has to write a model. A Kiln program is a VIBE file with one function, `model`. Build it with `./kiln build name.vibe` (add `--large` for one big picture), read the description it prints, look at `out/name-sheet.png` if you can see pictures, fix one thing, and build again.
 
 ```text
 <<"kiln.vibe"
@@ -75,6 +75,20 @@ Build a tree of shapes from `$ s *%Sdf = &k.s`, then turn it into a part. Each c
 }
 ```
 
+## Reading the description
+
+Each build prints what it made in words, so you can check a model without seeing it. `out/name.txt` has the same text with larger outlines and three slices. Everything is in millimeters.
+
+- `part`: name, size (x, y, z) and place. Parts with the same name and size share a line, such as `claw x6`. `40 pieces` means one part holds 40 shapes that don't share points.
+- `meets`: what each part does to the ones near it; each pair is listed once. `overlaps by about 2.0 mm` means the deepest point of one surface is 2 mm inside the other. `touches` means less than 0.1 mm either way. `gap` is the true distance between the surfaces, listed up to 2 mm.
+- **`FLOATING`: this part, or this piece of a part, isn't joined to anything that stands on the floor.** It gives the nearest thing and how far away it is. Fix these first, by moving the part until it sinks in 0.5 mm or more.
+- `separate`: several things stand on the floor and don't meet. That's right for a cup with a ball beside it, and wrong for a table with a loose leg.
+- `left-right`: how much of the surface matches when the model is mirrored at x = 0, and which parts don't. Expect under 100% for a mug with one handle.
+- `balance`: whether it stands on a flat floor or tips, which way, and by how much. It's simple geometry that takes every part as the same solid material, so a heavy base or a hollow shell you didn't model isn't counted.
+- `outline`: the front and the right side drawn in letters, one letter for each kind of part, `.` for empty. A letter means that some of the part shows there, so thin things look thicker than they are.
+
+The description doesn't cover color, shine or how smooth a surface is.
+
 ## Making it look good
 
 - Get the big shapes and proportions right first, then add detail. Look up real sizes.
@@ -83,4 +97,4 @@ Build a tree of shapes from `$ s *%Sdf = &k.s`, then turn it into a part. Each c
 - Pick three to five colors, and vary the roughness between materials.
 - Give each part a clear name. It becomes the object's name in Blender.
 - Repeat with loops and small functions: four legs, twelve spokes, a row of bricks. Vary each copy a little.
-- Read every warning. "Not closed" means a hole in a part. In the sheet, check for parts that float and for gaps seen from the back and the top.
+- Read every warning. "Not closed" means a hole in a part. Then check the description for `FLOATING`, and the sheet for gaps seen from the back and the top.

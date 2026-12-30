@@ -1,6 +1,6 @@
 # Kiln
 
-Kiln makes 3D models from small programs. You write a few lines of [VIBE](https://github.com/hanos1987/vibe) that say which shapes to use, where they go and how they're painted. Kiln builds the model, draws pictures of it from five sides, and saves a `.glb` file that you can open in Blender or a web viewer.
+Kiln makes 3D models from small programs. You write a few lines of [VIBE](https://github.com/hanos1987/vibe) that say which shapes to use, where they go and how they're painted. Kiln builds the model, draws pictures of it from five sides, describes it in words, and saves a `.glb` file that you can open in Blender or a web viewer.
 
 You can write the programs yourself, or have an AI do it.
 
@@ -31,10 +31,11 @@ cd kiln
 
 The first run also builds the VIBE compiler and the `kiln` command, so it takes a little longer.
 
-You'll get two files in the `out` folder:
+You'll get three files in the `out` folder:
 
 - `mug.glb` is the model.
 - `mug-sheet.png` is the sheet of pictures.
+- `mug.txt` is the description.
 
 If VIBE is somewhere else, set `KILN_VIBEC` to the full path of its `vibec` file.
 
@@ -78,9 +79,20 @@ Sizes are in millimeters, and up is +Z. [GUIDE.md](GUIDE.md) lists the shapes an
 
 ## Using an AI chat
 
-If your AI can't run commands, give it `GUIDE.md` and one file from `examples`, then say what you want: "Write a Kiln program for a wooden stool." Save its answer as a `.vibe` file and build it. If there's an error or the picture looks wrong, paste the error or show it the sheet and ask for a fix.
+If your AI can't run commands, give it `GUIDE.md` and one file from `examples`, then say what you want: "Write a Kiln program for a wooden stool." Save its answer as a `.vibe` file and build it. If there's an error or the picture looks wrong, paste the error or the description, or show it the sheet, and ask for a fix.
 
 Read a program before you run it, as you would any script from the internet. Kiln limits the time, memory and file size a build can use, but the program can still read and change your files.
+
+## The description
+
+Not every AI can see pictures, so each build also says in words what it made: the size and place of each part, which parts overlap, touch or miss each other and by how many millimeters, how well left matches right, and whether the model would stand or tip over. It also draws the front and side outlines in letters. These lines are from the lantern:
+
+```text
+  meets      dish: overlaps candle by about 2.0 mm
+  floating   nothing: every piece is joined, directly or through others, to one on the floor
+```
+
+A part that hangs in the air gets a line that starts with `FLOATING`. The distances are measured between the surfaces themselves. The depth of an overlap is a close estimate. The balance check takes every part as the same solid material. [GUIDE.md](GUIDE.md) explains each line.
 
 ## Options
 

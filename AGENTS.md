@@ -26,7 +26,7 @@ cd kiln
 
 The two folders must sit next to each other: Kiln looks for the compiler in `../vibe`. If either folder is already there, use it. The first build also builds the compiler, which took about 20 seconds on the computers we tried.
 
-You should see `closed     3 of 3 parts` and two new files, `out/mug.glb` (the model) and `out/mug-sheet.png` (the pictures). Show the person the picture.
+You should see `closed     3 of 3 parts` and three new files: `out/mug.glb` (the model), `out/mug-sheet.png` (the pictures) and `out/mug.txt` (the model described in words). Show the person the picture.
 
 ## 3. Make the model they asked for
 
@@ -36,13 +36,13 @@ You should see `closed     3 of 3 parts` and two new files, `out/mug.glb` (the m
 4. **Open `out/stool-sheet.png` and look at it.** It shows the model from the front, the side, the back and the top, plus one large view. Add `--large` for one big picture, `out/stool.png`.
 5. Write down what's wrong, fix it, and build again. Go through these every time:
    - Does it look like the real thing? Check the proportions before the details.
-   - Does any part float, sink too deep or poke through another? Look at the back and the top too.
-   - The build prints every part's size and place. Do the numbers match what you meant?
+   - Does any part float, sink too deep or poke through another? The build prints this: fix every line that says `FLOATING`, then read the `meets` lines. Look at the back and the top too.
+   - Do the printed sizes and places match what you meant? Does the `balance` line say it stands?
    - Is every part closed? Fix any line that says `warning`.
    - Are the edges softened, and do the colors and the shine suit the material?
 6. Expect several rounds. The examples took about ten each.
 
-If you can't open pictures, say so to the person. Check the printed sizes and places instead, and ask them to look.
+If you can't open pictures, say so to the person. Work from the description instead: the build prints it, and `out/stool.txt` has more. [GUIDE.md](GUIDE.md#reading-the-description) explains each line. It doesn't cover color or shine, so ask them to look.
 
 When you're done, give the person the picture and the path to the `.glb`, which opens in Blender. Tell them about anything that still looks off.
 
