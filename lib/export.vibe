@@ -25,6 +25,43 @@
   o.bpb(*u8(&w), 2)
 }
 
+; x with nine digits, as in 7.21460628e-6: enough to read back as exactly the same f32
+@ glb_num (o *%Buf, x f32) v {
+  $~ v f64 = fabs(f64(x))
+  ? v == 0.0 {
+    o.bpc(`0)
+    ^
+  }
+  $~ e = 0
+  * v < 1.0 {
+    v *= 10.0
+    e -= 1
+  }
+  * v >= 10.0 {
+    v /= 10.0
+    e += 1
+  }
+  $~ d s64 = s64((v * 1.0e8) + 0.5)
+  ? d == 1000000000 {
+    d = 100000000
+    e += 1
+  }
+  ? x < f32(0.0) {
+    o.bpc(`-)
+  }
+  o.bpf(f64(d) / 1.0e8, 8)
+  * o.p[o.n - 1] == `0 {
+    o.n -= 1
+  }
+  ? o.p[o.n - 1] == `. {
+    o.n -= 1
+  }
+  ? e != 0 {
+    o.bpc(`e)
+    o.bpn(e)
+  }
+}
+
 ; text inside a JSON string: quotes, backslashes and control bytes made safe
 @ glb_name (j *%Buf, s %Str) v {
   * i 0 s.n {
@@ -76,12 +113,12 @@
       ac.bps(",\"min\":[")
       * i 0 3 {
         glb_comma(ac, i == 0)
-        ac.bpf(f64(lo[i]), 12)
+        glb_num(ac, lo[i])
       }
       ac.bps("],\"max\":[")
       * i 0 3 {
         glb_comma(ac, i == 0)
-        ac.bpf(f64(hi[i]), 12)
+        glb_num(ac, hi[i])
       }
       ac.bps("]")
     }

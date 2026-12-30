@@ -78,5 +78,22 @@ for f in "$here"/test_*.vibe; do
     if tail -1 "$work/$n.log" | grep -q "^ok   $n"; then echo "ok   $n"; else cat "$work/$n.log"; bad=1; fi
 done
 
+# validate FILE: the glTF validator must find no errors in it; warnings are listed with their count
+validate() {
+    report=$("$validator" -o "$1" 2>/dev/null); rc=$?
+    found=$(printf '%s\n' "$report" | awk -F '"' '/"code":/ { c = $4 } /"severity": [01]/ { n[c]++ } END { for (c in n) printf " %s x%d", c, n[c] }')
+    if [ "$rc" -eq 0 ] && printf '%s' "$report" | grep -qF '"numErrors": 0'; then echo "ok   $(basename "$1") in the glTF validator, warnings:${found:- none}"
+    else echo "FAIL $(basename "$1") in the glTF validator (exit $rc):$found"; bad=1; fi
+}
+echo "== the examples"
+validator=${KILN_GLTF_VALIDATOR:-$(command -v gltf_validator)}
+for f in "$home"/examples/*.vibe; do
+    n=$(basename "$f" .vibe)
+    want "$n builds"               0 "  model  "      -- "$k" build "$f" --out "$work"
+    want "$n.glb has true numbers" 0 "ok    $n.glb"   -- "$work/test_export" "$work" "$work/$n.glb"
+    [ -z "$validator" ] || validate "$work/$n.glb"
+done
+[ -n "$validator" ] || echo "skipped the glTF validator: put gltf_validator on your PATH or set KILN_GLTF_VALIDATOR to its path"
+
 [ "$bad" -eq 0 ] && echo "all tests passed" || echo "some tests FAILED"
 exit "$bad"

@@ -120,6 +120,8 @@ A part that hangs in the air gets a line that starts with `FLOATING`. The distan
 sh tests/run.sh
 ```
 
+If you have the [Khronos glTF validator](https://github.com/KhronosGroup/glTF-Validator), put `gltf_validator` on your `PATH` or set `KILN_GLTF_VALIDATOR` to its full path, and the tests will also run it on every example.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

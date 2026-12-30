@@ -1,9 +1,10 @@
 ; test_export.vibe: writes a small model as .glb and reads the file back to check its shape.
-; Usage: test_export DIR. Exits 1 when a check fails.
+; Usage: test_export DIR [FILE.glb ...]. The numbers in each FILE are checked too. Exits 1 when a check fails.
 
 <<"std.vibe"
 <<"heap.vibe"
 <<"fs.vibe"
+<<"json.vibe"
 <<"shapes.vibe"
 <<"export.vibe"
 
@@ -34,13 +35,130 @@ $~ te_bad s64 = 0
   ^ (fabs(a - c) < 0.0001)
 }
 
+; item i of a JSON list, or 0 when there is none
+@ te_item (list *%JV, i s64) *%JV {
+  ? list == *%JV(0) {
+    ^ list
+  }
+  $ x %JV = list'
+  ?? x {
+    |Arr(xs) {
+      ? i < xs.n {
+        ^ xs.p[i]
+      }
+    }
+    |_ { }
+  }
+  ^ *%JV(0)
+}
+
+; a whole number kept under key, or 0 when there is none
+@ te_num (o *%JV, key %Str) s64 {
+  $ x *%JV = jget(o, key)
+  ? x == *%JV(0) {
+    ^ 0
+  }
+  ^ s64(jnum(x))
+}
+
+; where the data of accessor a starts in the file s
+@ te_data (s %Str, root *%JV, a *%JV) s64 {
+  $ view *%JV = te_item(jget(root, "bufferViews"), te_num(a, "bufferView"))
+  ^ (28 + te_u32(s, 12)) + (te_num(view, "byteOffset") + te_num(a, "byteOffset"))
+}
+
+; is each declared min or max, read as an f32, exactly the smallest or largest number stored?
+@ te_bounds (s %Str, root *%JV) b {
+  $ list *%JV = jget(root, "accessors")
+  $~ ok b = 1
+  $~ seen = 0
+  $~ i = 0
+  * te_item(list, i) != *%JV(0) {
+    $ a *%JV = te_item(list, i)
+    $ at s64 = te_data(s, root, a)
+    * c 0 3 {
+      $ lo *%JV = te_item(jget(a, "min"), c)
+      $ hi *%JV = te_item(jget(a, "max"), c)
+      ? (lo == *%JV(0)) || (hi == *%JV(0)) {
+        *<
+      }
+      $~ x0 f64 = te_f32(s, at + (c * 4))
+      $~ x1 f64 = x0
+      * j 1 te_num(a, "count") {
+        $ x f64 = te_f32(s, at + (((j * 3) + c) * 4))
+        x0 = fmin(x0, x)
+        x1 = fmax(x1, x)
+      }
+      seen += 1
+      ? (f64(f32(jnum(lo))) != x0) || (f64(f32(jnum(hi))) != x1) {
+        \print("        accessor {}, number {}: says {.17} to {.17}, holds {.17} to {.17}\n", i, c, jnum(lo), jnum(hi), x0, x1)
+        ok = 0
+      }
+    }
+    i += 1
+  }
+  ^ (ok && (seen > 0))
+}
+
+; does every index have a point, and every normal a length of 1?
+@ te_points (s %Str, root *%JV) b {
+  $ list *%JV = jget(root, "accessors")
+  $ meshes *%JV = jget(root, "meshes")
+  $~ i = 0
+  * te_item(meshes, i) != *%JV(0) {
+    $ p *%JV = te_item(jget(te_item(meshes, i), "primitives"), 0)
+    $ use *%JV = jget(p, "attributes")
+    $ n s64 = te_num(te_item(list, te_num(use, "POSITION")), "count")
+    $ idx *%JV = te_item(list, te_num(p, "indices"))
+    $ at s64 = te_data(s, root, idx)
+    * j 0 te_num(idx, "count") {
+      ? te_u32(s, at + (j * 4)) >= n {
+        \print("        mesh {}: index {} is past its {} points\n", i, te_u32(s, at + (j * 4)), n)
+        ^ 0
+      }
+    }
+    $ nrm *%JV = te_item(list, te_num(use, "NORMAL"))
+    $ na s64 = te_data(s, root, nrm)
+    * j 0 te_num(nrm, "count") {
+      $ x f64 = te_f32(s, na + (j * 12))
+      $ y f64 = te_f32(s, na + ((j * 12) + 4))
+      $ z f64 = te_f32(s, na + ((j * 12) + 8))
+      $ len f64 = sqrt(((x * x) + (y * y)) + (z * z))
+      ? !(fabs(len - 1.0) <= 0.001) {
+        \print("        mesh {}: normal {} has length {}\n", i, j, len)
+        ^ 0
+      }
+    }
+    i += 1
+  }
+  ^ (i > 0)
+}
+
+; the numbers in one .glb file, checked the way a glTF validator does
+@ te_glb (path %Str) b {
+  $ s %Str = fall(path.p)
+  ? s.n < 28 {
+    ^ 0
+  }
+  ?? jparse(ssub(s, 20, 20 + te_u32(s, 12))) {
+    |Ok(root) {
+      $ ok b = te_bounds(s, root)
+      ^ (te_points(s, root) && ok)
+    }
+    |Err(e) {
+      \print("        its JSON is broken at byte {}: {}\n", e.at, e.msg)
+    }
+  }
+  ^ 0
+}
+
 @! () s64 {
   $~ k %Kiln = kiln_new()
   $ wood s64 = k.paint(0x8A5A33, 0.6)
   $ lamp s64 = k.glow(0xFFCC66, 4.0)
   k.part("a \"quoted\" box", mesh_box(200.0, 100.0, 50.0), wood)
   $~ m %Mesh = mesh_ball(10.0, 10.0, 10.0, 24)
-  mesh_move(&m, 0.0, 0.0, 50.0)
+  mesh_move(&m, 0.0, 0.0, 0.0072146)  ; its lowest point is so near 0 that rounding would show
   $ ball s64 = k.part("ball", m, lamp)
   k.tint(ball, @te_red)
   $ path %Str = \fmt("{}/export.glb", arg(1))
@@ -69,5 +187,9 @@ $~ te_bad s64 = 0
   }
   te("24 points for a box with sharp edges", sfind(js, "\"count\":24") > 0)
   te("meters, +Y up", te_near(hi[0] - lo[0], 0.2) && te_near(hi[1] - lo[1], 0.05) && te_near(hi[2] - lo[2], 0.1) && te_near(lo[1], 0.0))
+  te("bounds are exact, indices and normals are right", te_glb(path))
+  * i 2 argc() {
+    te(base(arg(i)), te_glb(arg(i)))
+  }
   ^ min(te_bad, 1)
 }
