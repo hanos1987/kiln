@@ -101,6 +101,38 @@ jobs:
       - name: Kiln's tests
         if: always()
         run: cd "a folder/kiln" && sh tests/run.sh
+      - name: The model stops when Kiln goes away
+        if: always()
+        run: |
+          cd "a folder/kiln"
+          cat > "$RUNNER_TEMP/gone.py" <<'EOF'
+          import os, signal, subprocess, sys, time
+          def models():
+              return subprocess.run(["pgrep", "-x", "forever"], capture_output=True, text=True).stdout.split()
+          bad = 0
+          # Ctrl-C reaches every program of the window's group, and so does closing the window. A kill
+          # reaches Kiln alone.
+          for name, sig, group in (("Ctrl-C", signal.SIGINT, 1), ("closed window", signal.SIGHUP, 1), ("killed", signal.SIGKILL, 0)):
+              p = subprocess.Popen(["./kiln", "build", "tests/bad/forever.vibe", "--time", "60"], start_new_session=True)
+              t = time.time()
+              while not models() and time.time() - t < 30:
+                  time.sleep(0.05)
+              time.sleep(0.5)
+              ran = len(models())
+              (os.killpg if group else os.kill)(p.pid, sig)
+              p.wait()
+              t = time.time()
+              while models() and time.time() - t < 5:
+                  time.sleep(0.02)
+              left = models()
+              ok = ran > 0 and not left
+              bad += not ok
+              print("%s %s: ran %d, left %d after %.2f s" % ("ok  " if ok else "FAIL", name, ran, len(left), time.time() - t))
+              for m in left:
+                  os.kill(int(m), signal.SIGKILL)
+          sys.exit(bad)
+          EOF
+          python3 "$RUNNER_TEMP/gone.py"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with: { name: "mug-${{ matrix.os }}", path: "a folder/kiln/out/mug*.*" }
