@@ -1,0 +1,2430 @@
+; sdf.vibe: solid shapes described by distance, joined, cut and blended, then turned into a mesh.
+;
+;   %Sdf                     a pool of nodes. Make one with sdf_new, free it with sdf_free.
+;   sdf_sphere sdf_box sdf_rbox sdf_cylinder sdf_cone        shapes, each returns a node id
+;   sdf_torus sdf_ellipsoid sdf_capsule sdf_rcone            more shapes
+;   sdf_lathe sdf_lathe_m                                    a profile spun round Z (_m: with sharp corners)
+;   sdf_union sdf_diff sdf_inter sdf_smooth                  combine two nodes (smooth: k is the blend in mm)
+;   sdf_move sdf_rotate_x/y/z sdf_rotate_about               place one node
+;   sdf_scale sdf_squash sdf_mirror_x                        scale evenly, scale per axis, mirror
+;   sdf_offset sdf_hollow sdf_shell sdf_noise                grow or shrink, hollow out, skin, rough surface
+;   sdf_eval                                                 distance at a point; < 0 is inside
+;   sdf_box_of(s, id) %Bbox                                  a safe box round a node
+;   sdf_solid(s, id, cell) %Mesh                             the mesh of a node: this is the usual call
+;   sdf_mesh                                                 the same inside a box you give
+;
+; Millimeters, +Z up. Every shape sits on the floor, centered in X and Y, with its lowest point on
+; z = 0, except sdf_capsule and sdf_rcone, which are placed by their end points. Angles are in
+; degrees. Nodes are added with a child id, so build a tree bottom up.
+;
+; Meshing: each piece of surface inside a grid cell (a patch) gets its own vertex at the middle of
+; its crossings, so two sheets that pass through one cell stay apart. The patch is fanned out to its
+; crossings, which sit on grid edges and are shared by the cells around each edge. For sdf_mesh the
+; box must hold the whole shape with at least one cell to spare, or the mesh is open at the edge.
+
+<<"mesh.vibe"
+<<"math.vibe"
+<<"parallel.vibe"
+
+$$ SDF_SPHERE s64 = 1
+$$ SDF_BOX s64 = 2
+$$ SDF_CYL s64 = 3
+$$ SDF_TORUS s64 = 4
+$$ SDF_CAPSULE s64 = 5
+$$ SDF_UNION s64 = 6
+$$ SDF_DIFF s64 = 7
+$$ SDF_INTER s64 = 8
+$$ SDF_SMOOTH s64 = 9
+$$ SDF_MOVE s64 = 10
+$$ SDF_ROTX s64 = 11
+$$ SDF_ROTY s64 = 12
+$$ SDF_ROTZ s64 = 13
+$$ SDF_SCALE s64 = 14
+; kinds 1 to 5 and 15 to 19 are leaves (sdf_isleaf); 20 to 25 take one child
+$$ SDF_ELLIPSOID s64 = 15
+$$ SDF_RCONE s64 = 16
+$$ SDF_RBOX s64 = 17
+$$ SDF_CONE s64 = 18
+$$ SDF_LATHE s64 = 19
+$$ SDF_SHELL s64 = 20
+$$ SDF_MIRROR s64 = 21
+$$ SDF_NOISE s64 = 22
+$$ SDF_OFFSET s64 = 23
+$$ SDF_HOLLOW s64 = 24
+$$ SDF_SQUASH s64 = 25
+
+; the node pool: kind, two child ids, and eight parameters per node (pr[id * 8 + k]). px holds the
+; profile points of the lathes, as r, z pairs; a lathe's first two parameters give its slice of px
+%Sdf {
+  kind %Vec<s64>,
+  ca %Vec<s64>,
+  cb %Vec<s64>,
+  pr %Vec<f32>,
+  px %Vec<f32>
+}
+
+@ sdf_new () %Sdf {
+  ^ %Sdf{ kind: vnew(), ca: vnew(), cb: vnew(), pr: vnew(), px: vnew() }
+}
+
+@ sdf_free (s *%Sdf) v {
+  vfree(&s.kind)
+  vfree(&s.ca)
+  vfree(&s.cb)
+  vfree(&s.pr)
+  vfree(&s.px)
+}
+
+; add a node with eight zero parameters; returns its id
+@ sdf_put (s *%Sdf, kind s64, a s64, b s64) s64 {
+  s.kind.vpush(kind)
+  s.ca.vpush(a)
+  s.cb.vpush(b)
+  $ id s64 = (s.kind.n - 1)
+  * k 0 8 {
+    s.pr.vpush(f32(0.0))
+  }
+  ^ id
+}
+
+@ sdf_setp (s *%Sdf, id s64, k s64, v f32) v {
+  s.pr.p[(id * 8) + k] = v
+}
+
+; ---- constructors -----------------------------------------------------------
+
+; a sphere that sits on the floor (z=0), centered in x/y: its center is at (0, 0, r)
+@ sdf_sphere (s *%Sdf, r f32) s64 {
+  $ id s64 = sdf_put(s, SDF_SPHERE, 0, 0)
+  sdf_setp(s, id, 0, r)
+  ^ id
+}
+
+; a box that sits on the floor (z=0), centered in x/y: z goes from 0 to h
+@ sdf_box (s *%Sdf, w f32, d f32, h f32) s64 {
+  $ id s64 = sdf_put(s, SDF_BOX, 0, 0)
+  sdf_setp(s, id, 0, w / 2.0)
+  sdf_setp(s, id, 1, d / 2.0)
+  sdf_setp(s, id, 2, h / 2.0)
+  ^ id
+}
+
+; a cylinder that sits on the floor (z=0), centered in x/y: z goes from 0 to h
+@ sdf_cylinder (s *%Sdf, r f32, h f32) s64 {
+  $ id s64 = sdf_put(s, SDF_CYL, 0, 0)
+  sdf_setp(s, id, 0, r)
+  sdf_setp(s, id, 1, h / 2.0)
+  ^ id
+}
+
+; a ring that sits on the floor (z=0), centered in x/y: it lies in the XY plane, so its center is
+; at (0, 0, r). R from the axis to the tube's center, r the tube radius
+@ sdf_torus (s *%Sdf, big f32, r f32) s64 {
+  $ id s64 = sdf_put(s, SDF_TORUS, 0, 0)
+  sdf_setp(s, id, 0, big)
+  sdf_setp(s, id, 1, r)
+  ^ id
+}
+
+@ sdf_capsule (s *%Sdf, ax f32, ay f32, az f32, bx f32, by f32, bz f32, r f32) s64 {
+  $ id s64 = sdf_put(s, SDF_CAPSULE, 0, 0)
+  sdf_setp(s, id, 0, ax)
+  sdf_setp(s, id, 1, ay)
+  sdf_setp(s, id, 2, az)
+  sdf_setp(s, id, 3, bx)
+  sdf_setp(s, id, 4, by)
+  sdf_setp(s, id, 5, bz)
+  sdf_setp(s, id, 6, r)
+  ^ id
+}
+
+; an ellipsoid on the floor (z=0), centered in x/y: its center is at (0, 0, rz), with semi-axes rx, ry, rz.
+; The distance used is (|p / r| - 1) * the smallest semi-axis. That is 1-Lipschitz and its zero set is
+; exact, but it underestimates the true distance, most for long, thin shapes.
+@ sdf_ellipsoid (s *%Sdf, rx f32, ry f32, rz f32) s64 {
+  $ id s64 = sdf_put(s, SDF_ELLIPSOID, 0, 0)
+  sdf_setp(s, id, 0, rx)
+  sdf_setp(s, id, 1, ry)
+  sdf_setp(s, id, 2, rz)
+  ^ id
+}
+
+; a round cone: the hull of a sphere of radius ra at a and one of radius rb at b. Like sdf_capsule it
+; is placed by its end points, not on the floor.
+@ sdf_rcone (s *%Sdf, ax f32, ay f32, az f32, bx f32, by f32, bz f32, ra f32, rb f32) s64 {
+  $ id s64 = sdf_put(s, SDF_RCONE, 0, 0)
+  sdf_setp(s, id, 0, ax)
+  sdf_setp(s, id, 1, ay)
+  sdf_setp(s, id, 2, az)
+  sdf_setp(s, id, 3, bx)
+  sdf_setp(s, id, 4, by)
+  sdf_setp(s, id, 5, bz)
+  sdf_setp(s, id, 6, ra)
+  sdf_setp(s, id, 7, rb)
+  ^ id
+}
+
+; a box on the floor (z=0), centered in x/y, with full sizes w, d, h like sdf_box. Every edge is
+; rounded by r, clamped to half the smallest side.
+@ sdf_rbox (s *%Sdf, w f32, d f32, h f32, r f32) s64 {
+  $ id s64 = sdf_put(s, SDF_RBOX, 0, 0)
+  $~ rr f32 = r
+  $ hm f32 = sdf_fmin(w / 2.0, sdf_fmin(d / 2.0, h / 2.0))
+  ? rr > hm {
+    rr = hm
+  }
+  ? rr < 0.0 {
+    rr = 0.0
+  }
+  sdf_setp(s, id, 0, w / 2.0)
+  sdf_setp(s, id, 1, d / 2.0)
+  sdf_setp(s, id, 2, h / 2.0)
+  sdf_setp(s, id, 3, rr)
+  ^ id
+}
+
+; a capped cone on the floor (z=0), centered in x/y: radius r0 at the bottom, r1 at the top, height h.
+; r1 = 0 gives a point at the top.
+@ sdf_cone (s *%Sdf, r0 f32, r1 f32, h f32) s64 {
+  $ id s64 = sdf_put(s, SDF_CONE, 0, 0)
+  sdf_setp(s, id, 0, r0)
+  sdf_setp(s, id, 1, r1)
+  sdf_setp(s, id, 2, h / 2.0)
+  ^ id
+}
+
+; a solid of revolution about Z, from n profile points (r, z), n from 2 to 16, given in pts as
+; r0, z0, r1, z1, ... The solid is the region between the profile and the axis, closed by the first
+; and last points running straight in to the axis. The z values are measured from the lowest point,
+; so the solid sits on the floor. The profile is a smooth curve through the points, with no corners
+; (sdf_lathe_m marks the corners). The distance is the exact 2D distance in (r, z) to that curve.
+@ sdf_lathe (s *%Sdf, pts *f32, n0 s64) s64 {
+  ^ sdf_lathe_m(s, pts, n0, *u8(0))
+}
+
+; sdf_lathe with corners: sharp[i] = 1 makes point i a real corner, where the curve breaks and each
+; side has its own tangent (a barrel rim, a bottle lip). The two end points are always corners.
+; sharp may be nil (*u8(0)) for a smooth curve. The curve has no loops and does
+; not cross itself. It is sampled into a polyline of SDF_LSEG segments per span and kept in px. Its box is
+; the box of the samples. r is clamped to 0 or more on the curve.
+$$ SDF_LSEG s64 = 32
+; the segments are boxed in groups of SDF_LGRP (it divides SDF_LSEG), so a point tests only the
+; groups near it
+$$ SDF_LGRP s64 = 4
+
+@ sdf_lathe_m (s *%Sdf, pts *f32, n0 s64, sharp *u8) s64 {
+  $~ n s64 = n0
+  ? n < 2 {
+    \eprint("sdf_lathe warn: {} points, using 2\n", n)
+    n = 2
+  }
+  ? n > 16 {
+    \eprint("sdf_lathe warn: {} points, using 16\n", n)
+    n = 16
+  }
+  $ m s64 = ((SDF_LSEG * (n - 1)) + 1)
+  $~ sr [962]f64
+  $~ q [8]f64
+  $~ t [4]f64
+  $~ o [2]f64
+  $~ pos s64 = 0
+  * j 0 (n - 1) {
+    ; span j runs from point j to point j + 1, with the points before and after it for the tangents. A
+    ; corner's tangent runs along its chord: its outer neighbor is mirrored through it.
+    $ bx f64 = sdf_cp(pts, j, 0)
+    $ bz f64 = sdf_cp(pts, j, 1)
+    $ cx f64 = sdf_cp(pts, j + 1, 0)
+    $ cz f64 = sdf_cp(pts, j + 1, 1)
+    $~ ax f64 = ((2.0 * bx) - cx)
+    $~ az f64 = ((2.0 * bz) - cz)
+    ? sdf_corner(sharp, n, j) == 0 {
+      ax = sdf_cp(pts, j - 1, 0)
+      az = sdf_cp(pts, j - 1, 1)
+    }
+    $~ dx f64 = ((2.0 * cx) - bx)
+    $~ dz f64 = ((2.0 * cz) - bz)
+    ? sdf_corner(sharp, n, j + 1) == 0 {
+      dx = sdf_cp(pts, j + 2, 0)
+      dz = sdf_cp(pts, j + 2, 1)
+    }
+    q[0] = ax
+    q[1] = az
+    q[2] = bx
+    q[3] = bz
+    q[4] = cx
+    q[5] = cz
+    q[6] = dx
+    q[7] = dz
+    t[0] = 0.0
+    t[1] = (t[0] + sdf_knot(ax, az, bx, bz))
+    t[2] = (t[1] + sdf_knot(bx, bz, cx, cz))
+    t[3] = (t[2] + sdf_knot(cx, cz, dx, dz))
+    * k 0 SDF_LSEG {
+      $ u f64 = (t[1] + (((t[2] - t[1]) * f64(k)) / f64(SDF_LSEG)))
+      sdf_cr(q, t, u, o)
+      sr[(pos * 2)] = sdf_dmax(o[0], 0.0)
+      sr[(pos * 2) + 1] = o[1]
+      pos += 1
+    }
+  }
+  sr[(pos * 2)] = sdf_dmax(sdf_cp(pts, n - 1, 0), 0.0)
+  sr[(pos * 2) + 1] = sdf_cp(pts, n - 1, 1)
+  $~ zlo f64 = sr[1]
+  $~ zhi f64 = sr[1]
+  $~ rmax f64 = 0.0
+  * i 0 m {
+    zlo = sdf_dmin(zlo, sr[(2 * i) + 1])
+    zhi = sdf_dmax(zhi, sr[(2 * i) + 1])
+    rmax = sdf_dmax(rmax, sr[2 * i])
+  }
+  $ id s64 = sdf_put(s, SDF_LATHE, 0, 0)
+  $ off s64 = s.px.n
+  * i 0 m {
+    s.px.vpush(f32(sr[2 * i]))
+    s.px.vpush(f32(sr[(2 * i) + 1] - zlo))
+  }
+  ; the box of each group: its SDF_LGRP segments, so SDF_LGRP + 1 samples, as r min, r max, z min, z max
+  $ boff s64 = s.px.n
+  $ ng s64 = ((m - 1) / SDF_LGRP)
+  * j 0 ng {
+    $~ bmin f64 = 1.0e18
+    $~ bmax f64 = -1.0e18
+    $~ zmin f64 = 1.0e18
+    $~ zmax f64 = -1.0e18
+    * k 0 (SDF_LGRP + 1) {
+      $ si s64 = ((SDF_LGRP * j) + k)
+      $ rv f64 = f64(s.px.p[off + (2 * si)])
+      $ zv f64 = f64(s.px.p[off + (2 * si) + 1])
+      bmin = sdf_dmin(bmin, rv)
+      bmax = sdf_dmax(bmax, rv)
+      zmin = sdf_dmin(zmin, zv)
+      zmax = sdf_dmax(zmax, zv)
+    }
+    s.px.vpush(f32(bmin))
+    s.px.vpush(f32(bmax))
+    s.px.vpush(f32(zmin))
+    s.px.vpush(f32(zmax))
+  }
+  sdf_setp(s, id, 0, f32(off))
+  sdf_setp(s, id, 1, f32(m))
+  ; the box pads are 0.01 mm, so f32 rounding can never leave a sample outside the box
+  sdf_setp(s, id, 2, f32(rmax) + 0.01)
+  sdf_setp(s, id, 3, f32(zhi - zlo) + 0.01)
+  sdf_setp(s, id, 4, f32(boff))
+  sdf_setp(s, id, 5, f32(ng))
+  ^ id
+}
+
+; the corner flag of point i: the two end points always are, others when marked in sharp (nil: no marks)
+@ sdf_corner (sharp *u8, n s64, i s64) s64 {
+  ? (i == 0) || (i == (n - 1)) {
+    ^ 1
+  }
+  ? sharp == *u8(0) {
+    ^ 0
+  }
+  ^ s64(sharp[i])
+}
+
+; control point i of a lathe, coordinate c (0 r, 1 z), in f64
+@ sdf_cp (pts *f32, i s64, c s64) f64 {
+  ^ f64(pts[(2 * i) + c])
+}
+
+; the knot step from point a to point b: the square root of their distance (floored so
+; no step is zero)
+@ sdf_knot (ax f64, az f64, bx f64, bz f64) f64 {
+  $ dx f64 = (bx - ax)
+  $ dz f64 = (bz - az)
+  $ dist f64 = \sqrt(sdf_dmax((dx * dx) + (dz * dz), 1.0e-6))
+  ^ \sqrt(dist)
+}
+
+; the point of the smooth curve at parameter u between the middle two of four points q (p0 r, z,
+; p1 r, z, p2 r, z, p3 r, z) with knots t[0..3]. Writes r and z to o.
+@ sdf_cr (q *f64, t *f64, u f64, o *f64) v {
+  * c 0 2 {
+    $ p0 f64 = q[c]
+    $ p1 f64 = q[2 + c]
+    $ p2 f64 = q[4 + c]
+    $ p3 f64 = q[6 + c]
+    $ a1 f64 = ((((t[1] - u) * p0) + ((u - t[0]) * p1)) / (t[1] - t[0]))
+    $ a2 f64 = ((((t[2] - u) * p1) + ((u - t[1]) * p2)) / (t[2] - t[1]))
+    $ a3 f64 = ((((t[3] - u) * p2) + ((u - t[2]) * p3)) / (t[3] - t[2]))
+    $ b1 f64 = ((((t[2] - u) * a1) + ((u - t[0]) * a2)) / (t[2] - t[0]))
+    $ b2 f64 = ((((t[3] - u) * a2) + ((u - t[1]) * a3)) / (t[3] - t[1]))
+    o[c] = ((((t[2] - u) * b1) + ((u - t[1]) * b2)) / (t[2] - t[1]))
+  }
+}
+
+; ---- operations -------------------------------------------------------------
+
+@ sdf_union (s *%Sdf, a s64, b s64) s64 {
+  ^ sdf_put(s, SDF_UNION, a, b)
+}
+
+; a minus b
+@ sdf_diff (s *%Sdf, a s64, b s64) s64 {
+  ^ sdf_put(s, SDF_DIFF, a, b)
+}
+
+@ sdf_inter (s *%Sdf, a s64, b s64) s64 {
+  ^ sdf_put(s, SDF_INTER, a, b)
+}
+
+; smooth union; k is the blend distance in mm (k <= 0 is a plain union)
+@ sdf_smooth (s *%Sdf, a s64, b s64, k f32) s64 {
+  $ id s64 = sdf_put(s, SDF_SMOOTH, a, b)
+  sdf_setp(s, id, 0, k)
+  ^ id
+}
+
+@ sdf_move (s *%Sdf, a s64, dx f32, dy f32, dz f32) s64 {
+  $ id s64 = sdf_put(s, SDF_MOVE, a, 0)
+  sdf_setp(s, id, 0, dx)
+  sdf_setp(s, id, 1, dy)
+  sdf_setp(s, id, 2, dz)
+  ^ id
+}
+
+; rotate by degrees about an axis through the origin; same sense as mesh_rotate_x/y/z
+@ sdf_rotate_x (s *%Sdf, a s64, deg f64) s64 {
+  $ rad f64 = ((deg * M_PI) / 180.0)
+  $ id s64 = sdf_put(s, SDF_ROTX, a, 0)
+  sdf_setp(s, id, 0, f32(cos(rad)))
+  sdf_setp(s, id, 1, f32(sin(rad)))
+  ^ id
+}
+
+@ sdf_rotate_y (s *%Sdf, a s64, deg f64) s64 {
+  $ rad f64 = ((deg * M_PI) / 180.0)
+  $ id s64 = sdf_put(s, SDF_ROTY, a, 0)
+  sdf_setp(s, id, 0, f32(cos(rad)))
+  sdf_setp(s, id, 1, f32(sin(rad)))
+  ^ id
+}
+
+@ sdf_rotate_z (s *%Sdf, a s64, deg f64) s64 {
+  $ rad f64 = ((deg * M_PI) / 180.0)
+  $ id s64 = sdf_put(s, SDF_ROTZ, a, 0)
+  sdf_setp(s, id, 0, f32(cos(rad)))
+  sdf_setp(s, id, 1, f32(sin(rad)))
+  ^ id
+}
+
+; uniform scale by k (k > 0)
+@ sdf_scale (s *%Sdf, a s64, k f32) s64 {
+  $ id s64 = sdf_put(s, SDF_SCALE, a, 0)
+  sdf_setp(s, id, 0, k)
+  ^ id
+}
+
+; a hollow skin of thickness t around a's surface: |d_a| - t/2, so it has an outer and an inner
+; surface, t/2 either side of a's
+@ sdf_shell (s *%Sdf, a s64, t f32) s64 {
+  $ id s64 = sdf_put(s, SDF_SHELL, a, 0)
+  sdf_setp(s, id, 0, t)
+  ^ id
+}
+
+; a moved out by t mm: the value is d - t, so t > 0 grows the shape and t < 0 shrinks it. The
+; value stays 1-Lipschitz.
+@ sdf_offset (s *%Sdf, a s64, t f32) s64 {
+  $ id s64 = sdf_put(s, SDF_OFFSET, a, 0)
+  sdf_setp(s, id, 0, t)
+  ^ id
+}
+
+; a minus its own inward offset by wall: a skin of thickness wall that follows a's surface
+; everywhere, bowl bottoms included. The value is max(d, -(d + wall)), which is 1-Lipschitz.
+@ sdf_hollow (s *%Sdf, a s64, wall f32) s64 {
+  $ id s64 = sdf_put(s, SDF_HOLLOW, a, 0)
+  sdf_setp(s, id, 0, wall)
+  ^ id
+}
+
+; a mirrored across the YZ plane: what a has at +x appears at -x too. Build the +x half of a, and
+; this mirrors it. Its box is a's box made symmetric in x, keeping the +x half: a block that
+; straddles x = 0 maps to x from 0 to the larger of its two reaches.
+@ sdf_mirror_x (s *%Sdf, a s64) s64 {
+  ^ sdf_put(s, SDF_MIRROR, a, 0)
+}
+
+; turn a by deg degrees about the axis (0 x, 1 y, 2 z) through the point (px, py, pz): move the
+; point to the origin, rotate, and move it back. Any other axis prints a warning on stderr and
+; returns a unchanged.
+@ sdf_rotate_about (s *%Sdf, a s64, px f32, py f32, pz f32, axis s64, deg f64) s64 {
+  ? (axis < 0) || (axis > 2) {
+    \eprint("sdf_rotate_about warn: axis {} is not 0, 1 or 2, child unchanged\n", axis)
+    ^ a
+  }
+  $ back s64 = sdf_move(s, a, -px, -py, -pz)
+  $~ turned s64 = back
+  ? axis == 0 {
+    turned = sdf_rotate_x(s, back, deg)
+  } : ? axis == 1 {
+    turned = sdf_rotate_y(s, back, deg)
+  } : {
+    turned = sdf_rotate_z(s, back, deg)
+  }
+  ^ sdf_move(s, turned, px, py, pz)
+}
+
+; a's surface moved by seeded value noise: d = (d_a + amp * n(p)) / (1 + amp * L), where n is in
+; [-1, 1) on a lattice of spacing size mm (smooth quintic fade), and L = 6.5 / size bounds |grad n|
+; per mm. Per lattice cell each axis has |dn/du| <= 1.875 * 2 = 3.75 (1.875 bounds the fade's slope,
+; 2 the difference of two bilinear sums), so |grad n| <= sqrt(3) * 3.75 < 6.5 in lattice units. The
+; division keeps the node 1-Lipschitz. size > 0. The seed is an integer from 0 to 16777215.
+@ sdf_noise (s *%Sdf, a s64, amp f32, size f32, seed s64) s64 {
+  $ id s64 = sdf_put(s, SDF_NOISE, a, 0)
+  sdf_setp(s, id, 0, amp)
+  sdf_setp(s, id, 1, size)
+  sdf_setp(s, id, 2, f32(seed))
+  ^ id
+}
+
+
+; Scale a per axis by kx, ky, kz (above 0), about the origin. The distance is the child's at the
+; scaled point, times the smallest scale, so it stays 1-Lipschitz. Refused (-1, with a message)
+; when a scale is 0 or less.
+@ sdf_squash (s *%Sdf, a s64, kx f32, ky f32, kz f32) s64 {
+  ? (kx <= 0.0) || (ky <= 0.0) || (kz <= 0.0) {
+    \eprint("sdf_squash refused: scales {} {} {} must be above 0\n", kx, ky, kz)
+    ^ -1
+  }
+  $ id s64 = sdf_put(s, SDF_SQUASH, a, 0)
+  sdf_setp(s, id, 0, kx)
+  sdf_setp(s, id, 1, ky)
+  sdf_setp(s, id, 2, kz)
+  ^ id
+}
+
+
+; ---- evaluation -------------------------------------------------------------
+
+@ sdf_fmin (a f32, b f32) f32 {
+  ? a < b {
+    ^ a
+  }
+  ^ b
+}
+
+@ sdf_fmax (a f32, b f32) f32 {
+  ? a > b {
+    ^ a
+  }
+  ^ b
+}
+
+@ sdf_len2 (a f32, b f32) f32 {
+  ^ \sqrt((a * a) + (b * b))
+}
+
+@ sdf_len3 (a f32, b f32, c f32) f32 {
+  ^ \sqrt(((a * a) + (b * b)) + (c * c))
+}
+
+; a leaf is a primitive, with no children
+@ sdf_isleaf (k s64) b {
+  ^ ((k <= SDF_CAPSULE) || ((k >= SDF_ELLIPSOID) && (k <= SDF_LATHE)))
+}
+
+@ sdf_sgn (a f64) f64 {
+  ? a < 0.0 {
+    ^ -1.0
+  }
+  ? a > 0.0 {
+    ^ 1.0
+  }
+  ^ 0.0
+}
+
+%SdfRoundAxis { x f64, y f64, z f64, length2 f64, radius_diff f64, side f64 }
+%SdfRoundTerms<T> { along T, beyond T, radial2 T, along2 T, beyond2 T, limit T }
+
+@ sdf_round_axis (ax f64, ay f64, az f64, bx f64, by f64, bz f64, ra f64, rb f64) %SdfRoundAxis {
+  $ x f64 = bx - ax
+  $ y f64 = by - ay
+  $ z f64 = bz - az
+  $ l2 f64 = (((x * x) + (y * y)) + (z * z))
+  $ rr f64 = ra - rb
+  ^ %SdfRoundAxis{ x: x, y: y, z: z, length2: l2, radius_diff: rr, side: l2 - (rr * rr) }
+}
+
+@ sdf_round_terms<T> (px T, py T, pz T, axis *%SdfRoundAxis, out *%SdfRoundTerms<T>) v {
+  $ l2 T = T(axis.length2)
+  $ x T = T(axis.x)
+  $ y T = T(axis.y)
+  $ z T = T(axis.z)
+  $ along T = (((px * x) + (py * y)) + (pz * z))
+  $ beyond T = along - l2
+  $ ex T = ((px * l2) - (x * along))
+  $ ey T = ((py * l2) - (y * along))
+  $ ez T = ((pz * l2) - (z * along))
+  $ r2 T = (((ex * ex) + (ey * ey)) + (ez * ez))
+  out.along = along
+  out.beyond = beyond
+  out.radial2 = r2
+  out.along2 = ((along * along) * l2)
+  out.beyond2 = ((beyond * beyond) * l2)
+  out.limit = (T(axis.radius_diff * fabs(axis.radius_diff)) * r2)
+  ^
+}
+
+@ sdf_round_region (along f64, beyond f64, along2 f64, beyond2 f64, limit f64, side f64) s64 {
+  ? (((sdf_sgn(beyond) * side) * beyond2) > limit) {
+    ^ 1
+  }
+  ? (((sdf_sgn(along) * side) * along2) < limit) {
+    ^ -1
+  }
+  ^ 0
+}
+
+@ sdf_round_distance<T> (r2 T, along T, a2 T, b2 T, axis *%SdfRoundAxis, ra f64, rb f64, region s64) T {
+  $ il2 T = T(1.0 / axis.length2)
+  ? region == 1 {
+    ^ (((\vsqrt(r2 + b2)) * il2) - T(rb))
+  }
+  ? region == -1 {
+    ^ (((\vsqrt(r2 + a2)) * il2) - T(ra))
+  }
+  ^ (((\vsqrt((r2 * T(axis.side)) * il2)) + (along * T(axis.radius_diff))) * il2) - T(ra)
+}
+
+; The exact distance to a round cone, with scalar evaluation when one end sphere contains the other.
+@ sdf_rcone_d (px f64, py f64, pz f64, ax f64, ay f64, az f64, bx f64, by f64, bz f64, ra f64, rb f64) f64 {
+  $~ axis %SdfRoundAxis = sdf_round_axis(ax, ay, az, bx, by, bz, ra, rb)
+  $ pax f64 = px - ax
+  $ pay f64 = py - ay
+  $ paz f64 = pz - az
+  ? axis.side <= 0.0 {
+    $ da f64 = (\sqrt(((pax * pax) + (pay * pay)) + (paz * paz)) - ra)
+    $ pbx f64 = (px - bx)
+    $ pby f64 = (py - by)
+    $ pbz f64 = (pz - bz)
+    $ db f64 = (\sqrt(((pbx * pbx) + (pby * pby)) + (pbz * pbz)) - rb)
+    ^ sdf_dmin(da, db)
+  }
+  $~ t %SdfRoundTerms<f64>
+  sdf_round_terms(pax, pay, paz, &axis, &t)
+  $ region s64 = sdf_round_region(t.along, t.beyond, t.along2, t.beyond2, t.limit, axis.side)
+  ^ sdf_round_distance(t.radial2, t.along, t.along2, t.beyond2, &axis, ra, rb, region)
+}
+
+@ sdf_round_pair (x f64x2, y f64x2, z f64x2, axis *%SdfRoundAxis, ra f64, rb f64) f64x2 {
+  $~ t %SdfRoundTerms<f64x2>
+  sdf_round_terms(x, y, z, axis, &t)
+  $ a s64 = sdf_round_region(\vget(t.along, 0), \vget(t.beyond, 0), \vget(t.along2, 0), \vget(t.beyond2, 0), \vget(t.limit, 0), axis.side)
+  $ b s64 = sdf_round_region(\vget(t.along, 1), \vget(t.beyond, 1), \vget(t.along2, 1), \vget(t.beyond2, 1), \vget(t.limit, 1), axis.side)
+  ? a == b {
+    ^ sdf_round_distance(t.radial2, t.along, t.along2, t.beyond2, axis, ra, rb, a)
+  }
+  ; The terms are shared even when the points use different end or side formulas.
+  $~ d [2]f64
+  d[0] = sdf_round_distance(\vget(t.radial2, 0), \vget(t.along, 0), \vget(t.along2, 0), \vget(t.beyond2, 0), axis, ra, rb, a)
+  d[1] = sdf_round_distance(\vget(t.radial2, 1), \vget(t.along, 1), \vget(t.along2, 1), \vget(t.beyond2, 1), axis, ra, rb, b)
+  ^ (*f64x2(&d[0]))'
+}
+
+@ sdf_round_scalar (s *%Sdf, o s64, xx *f32, yy *f32, zz *f32, dst *f32) v {
+  dst[0] = f32(sdf_rcone_d(f64(xx[0]), f64(yy[0]), f64(zz[0]), f64(s.pr.p[o]), f64(s.pr.p[o + 1]), f64(s.pr.p[o + 2]), f64(s.pr.p[o + 3]), f64(s.pr.p[o + 4]), f64(s.pr.p[o + 5]), f64(s.pr.p[o + 6]), f64(s.pr.p[o + 7])))
+  ^
+}
+
+@ sdf_round_wide (s *%Sdf, o s64, xx *f32, yy *f32, zz *f32, dst *f32) v {
+  $ ax f64 = f64(s.pr.p[o])
+  $ ay f64 = f64(s.pr.p[o + 1])
+  $ az f64 = f64(s.pr.p[o + 2])
+  $ bx f64 = f64(s.pr.p[o + 3])
+  $ by f64 = f64(s.pr.p[o + 4])
+  $ bz f64 = f64(s.pr.p[o + 5])
+  $ ra f64 = f64(s.pr.p[o + 6])
+  $ rb f64 = f64(s.pr.p[o + 7])
+  $~ axis %SdfRoundAxis = sdf_round_axis(ax, ay, az, bx, by, bz, ra, rb)
+  ? axis.side <= 0.0 {
+    * i 0 4 {
+      dst[i] = f32(sdf_rcone_d(f64(xx[i]), f64(yy[i]), f64(zz[i]), ax, ay, az, bx, by, bz, ra, rb))
+    }
+    ^
+  }
+  $~ px [2]f64
+  $~ py [2]f64
+  $~ pz [2]f64
+  $~ i s64 = 0
+  * i < 4 {
+    * j 0 2 {
+      px[j] = f64(xx[i + j]) - ax
+      py[j] = f64(yy[i + j]) - ay
+      pz[j] = f64(zz[i + j]) - az
+    }
+    $ d f64x2 = sdf_round_pair((*f64x2(&px[0]))', (*f64x2(&py[0]))', (*f64x2(&pz[0]))', &axis, ra, rb)
+    dst[i] = f32(\vget(d, 0))
+    dst[i + 1] = f32(\vget(d, 1))
+    i += 2
+  }
+  ^
+}
+
+@ sdf_round_points<T> (s *%Sdf, o s64, x T, y T, z T, round @(*%Sdf, s64, *f32, *f32, *f32, *f32) v) T {
+  $~ out T
+  round(s, o, *f32(&x), *f32(&y), *f32(&z), *f32(&out))
+  ^ out
+}
+
+; the exact distance from (x, y, z) to a capped cone centered on the origin with half height hh, radius
+; r0 at the bottom and r1 at the top. z is measured from the cone's center.
+@ sdf_cone_d (x f64, y f64, z f64, r0 f64, r1 f64, hh f64) f64 {
+  $ qx f64 = \sqrt((x * x) + (y * y))
+  $ qy f64 = z
+  $~ rq f64 = r1
+  ? qy < 0.0 {
+    rq = r0
+  }
+  $ cax f64 = (qx - sdf_dmin(qx, rq))
+  $ cay f64 = (fabs(qy) - hh)
+  $ k2x f64 = (r1 - r0)
+  $ k2y f64 = (2.0 * hh)
+  $~ t f64 = ((((r1 - qx) * k2x) + ((hh - qy) * k2y)) / ((k2x * k2x) + (k2y * k2y)))
+  t = sdf_dmin(sdf_dmax(t, 0.0), 1.0)
+  $ cbx f64 = ((qx - r1) + (k2x * t))
+  $ cby f64 = ((qy - hh) + (k2y * t))
+  $~ s f64 = 1.0
+  ? (cbx < 0.0) && (cay < 0.0) {
+    s = -1.0
+  }
+  ^ s * \sqrt(sdf_dmin((cax * cax) + (cay * cay), (cbx * cbx) + (cby * cby)))
+}
+
+; vertex i of a lathe's polygon, coordinate c (0 r, 1 z), in f64. Vertex 0 is on the axis at the
+; first point's z, vertices 1 to np are the profile, and vertex np + 1 is on the axis at the last z.
+@ sdf_lv (s *%Sdf, off s64, np s64, i s64, c s64) f64 {
+  ? i == 0 {
+    ? c == 0 {
+      ^ 0.0
+    }
+    ^ f64(s.px.p[off + 1])
+  }
+  ? i == (np + 1) {
+    ? c == 0 {
+      ^ 0.0
+    }
+    ^ f64(s.px.p[off + (2 * (np - 1)) + 1])
+  }
+  ^ f64(s.px.p[off + (2 * (i - 1)) + c])
+}
+
+; the squared distance from (px, pz) to the segment from (ar, az) to (br, bz)
+@ sdf_seg2 (px f64, pz f64, ar f64, az f64, br f64, bz f64) f64 {
+  $ ex f64 = (br - ar)
+  $ ez f64 = (bz - az)
+  $ wx f64 = (px - ar)
+  $ wz f64 = (pz - az)
+  $~ t f64 = 0.0
+  $ l2 f64 = ((ex * ex) + (ez * ez))
+  ? l2 > 0.0 {
+    t = (((wx * ex) + (wz * ez)) / l2)
+  }
+  t = sdf_dmin(sdf_dmax(t, 0.0), 1.0)
+  $ dx f64 = (wx - (t * ex))
+  $ dz f64 = (wz - (t * ez))
+  ^ ((dx * dx) + (dz * dz))
+}
+
+; one edge e of a lathe's polygon (see sdf_lathe_d): the squared distance from (rr, zz) to it goes into
+; best[0] when it is a profile edge, and its crossing of the ray to +r flips inside[0]
+@ sdf_lathe_edge (s *%Sdf, off s64, np s64, e s64, rr f64, zz f64, best *f64, inside *s64) v {
+  $ e1 s64 = ((e + 1) % (np + 2))
+  $ ar f64 = sdf_lv(s, off, np, e, 0)
+  $ az f64 = sdf_lv(s, off, np, e, 1)
+  $ br f64 = sdf_lv(s, off, np, e1, 0)
+  $ bz f64 = sdf_lv(s, off, np, e1, 1)
+  ? e < (np + 1) {
+    best[0] = sdf_dmin(best[0], sdf_seg2(rr, zz, ar, az, br, bz))
+  }
+  ? ((az > zz) && (bz <= zz)) || ((bz > zz) && (az <= zz)) {
+    $ xi f64 = (ar + (((zz - az) * (br - ar)) / (bz - az)))
+    ? rr < xi {
+      inside[0] = (1 - inside[0])
+    }
+  }
+}
+
+; the exact 2D signed distance from (rr, zz) to a lathe's polygon, negative inside, in f64. The
+; polygon is the sampled profile (np points at off in px) closed by its ends running in to the axis.
+; Its axis edges are left out of the distance (they are not on the surface) but count in the inside
+; test, a ray to +r. A point on the axis is inside when its z is in range. The profile's spans have
+; boxes (ng of them, 4 numbers each at boff: r min, r max, z min, z max, one per group of SDF_LGRP
+; segments). A group whose box is farther than the best distance so far, and that the ray cannot cross
+; (zz outside its z range), is skipped: it cannot change the answer.
+@ sdf_lathe_d (s *%Sdf, off s64, np s64, boff s64, ng s64, rr f64, zz f64) f64 {
+  $~ best [1]f64
+  best[0] = 1.0e18
+  $~ inside [1]s64
+  inside[0] = 0
+  sdf_lathe_edge(s, off, np, 0, rr, zz, best, inside)
+  sdf_lathe_edge(s, off, np, np, rr, zz, best, inside)
+  ; pass 0 takes the groups whose z range holds zz (they can cross the ray, and they are near); pass 1
+  ; takes the others, now that best is small, when their box is nearer than best
+  * pass 0 2 {
+    * j 0 ng {
+      $ bo s64 = (boff + (4 * j))
+      $ rmn f64 = f64(s.px.p[bo])
+      $ rmx f64 = f64(s.px.p[bo + 1])
+      $ zmn f64 = f64(s.px.p[bo + 2])
+      $ zmx f64 = f64(s.px.p[bo + 3])
+      $~ inz s64 = 0
+      ? (zz >= zmn) && (zz <= zmx) {
+        inz = 1
+      }
+      $ dr f64 = sdf_dmax(0.0, sdf_dmax(rmn - rr, rr - rmx))
+      $ dz f64 = sdf_dmax(0.0, sdf_dmax(zmn - zz, zz - zmx))
+      $ gap2 f64 = ((dr * dr) + (dz * dz))
+      ? ((pass == 0) && (inz == 1)) || ((pass == 1) && (inz == 0) && (gap2 < best[0])) {
+        * k 0 SDF_LGRP {
+          sdf_lathe_edge(s, off, np, (SDF_LGRP * j) + k + 1, rr, zz, best, inside)
+        }
+      }
+    }
+  }
+  $ d f64 = \sqrt(best[0])
+  ? inside[0] == 1 {
+    ^ -d
+  }
+  ^ d
+}
+
+; a lattice value in [-1, 1) for lattice point (ix, iy, iz): an integer hash, so every target gets the
+; same numbers
+@ sdf_hash (ix s64, iy s64, iz s64, seed s64) f64 {
+  $~ h u32 = (u32(seed) * 2654435761)
+  h = (h ^ (u32(ix) * 2246822519))
+  h = (h ^ (u32(iy) * 3266489917))
+  h = (h ^ (u32(iz) * 668265263))
+  h = (h ^ (h >> 16))
+  h = (h * 2246822507)
+  h = (h ^ (h >> 13))
+  h = (h * 3266489909)
+  h = (h ^ (h >> 16))
+  ^ (((2.0 * f64(h >> 8)) / 16777216.0) - 1.0)
+}
+
+; the quintic fade 6t^5 - 15t^4 + 10t^3, which has zero slope and curvature at 0 and 1
+@ sdf_fade (t f64) f64 {
+  $ q f64 = (((6.0 * t) - 15.0) * t)
+  ^ ((t * t) * (t * (q + 10.0)))
+}
+
+@ sdf_lerp (a f64, b f64, t f64) f64 {
+  ^ (a + ((b - a) * t))
+}
+
+; smooth value noise at (x, y, z) in lattice units, in [-1, 1)
+@ sdf_vnoise (x f64, y f64, z f64, seed s64) f64 {
+  $ fx f64 = floor(x)
+  $ fy f64 = floor(y)
+  $ fz f64 = floor(z)
+  $ ix s64 = s64(fx)
+  $ iy s64 = s64(fy)
+  $ iz s64 = s64(fz)
+  $ ux f64 = sdf_fade(x - fx)
+  $ uy f64 = sdf_fade(y - fy)
+  $ uz f64 = sdf_fade(z - fz)
+  $ x00 f64 = sdf_lerp(sdf_hash(ix, iy, iz, seed), sdf_hash(ix + 1, iy, iz, seed), ux)
+  $ x10 f64 = sdf_lerp(sdf_hash(ix, iy + 1, iz, seed), sdf_hash(ix + 1, iy + 1, iz, seed), ux)
+  $ x01 f64 = sdf_lerp(sdf_hash(ix, iy, iz + 1, seed), sdf_hash(ix + 1, iy, iz + 1, seed), ux)
+  $ x11 f64 = sdf_lerp(sdf_hash(ix, iy + 1, iz + 1, seed), sdf_hash(ix + 1, iy + 1, iz + 1, seed), ux)
+  $ y0 f64 = sdf_lerp(x00, x10, uy)
+  $ y1 f64 = sdf_lerp(x01, x11, uy)
+  ^ sdf_lerp(y0, y1, uz)
+}
+
+; the signed distance from the point (x, y, z) to node id; negative inside
+@ sdf_eval (s *%Sdf, id s64, x f32, y f32, z f32) f32 {
+  ^ sdf_evalm(s, id, x, y, z, *u8(0))
+}
+
+; sdf_eval with a skip mask sk (one byte per node, or nil). A union or smooth union with sk[id] = 1
+; takes only its first child, with 2 only its second: sdf_prepare sets these where the other child
+; cannot be the result anywhere in the block. Without a mask this is sdf_eval.
+@ sdf_evalm (s *%Sdf, id s64, x f32, y f32, z f32, sk *u8) f32 {
+  ^ sdf_eval_packet(s, id, x, y, z, sk, @sdf_round_scalar)
+}
+
+@ sdf_packet_abs<T> (v T) T {
+  ^ \vmax((T(0.0) - v), v)
+}
+
+@ sdf_packet_len2<T> (a T, b T) T {
+  ^ \vsqrt((a * a) + (b * b))
+}
+
+@ sdf_packet_len3<T> (a T, b T, c T) T {
+  ^ \vsqrt(((a * a) + (b * b)) + (c * c))
+}
+
+; Evaluate special operations lane by lane. T is f32 or f32x4.
+@ sdf_eval_fallback<T> (s *%Sdf, id s64, x T, y T, z T, sk *u8) T {
+  $~ d T
+  $ lanes s64 = #T / 4
+  * j 0 lanes {
+    (*f32(&d))[j] = sdf_eval_special(s, id, (*f32(&x))[j], (*f32(&y))[j], (*f32(&z))[j], sk)
+  }
+  ^ d
+}
+
+; the one-point shapes: a cone and a lathe
+@ sdf_eval_solid (s *%Sdf, id s64, x f32, y f32, z f32) f32 {
+  $ k s64 = s.kind.p[id]
+  $ o s64 = (id * 8)
+  $ p0 f32 = s.pr.p[o]
+  $ p1 f32 = s.pr.p[o + 1]
+  $ p2 f32 = s.pr.p[o + 2]
+  ? k == SDF_CONE {
+    ^ f32(sdf_cone_d(f64(x), f64(y), f64(z - p2), f64(p0), f64(p1), f64(p2)))
+  }
+  ? k == SDF_LATHE {
+    ^ f32(sdf_lathe_d(s, s64(p0), s64(p1), s64(s.pr.p[o + 4]), s64(s.pr.p[o + 5]), f64(sdf_len2(x, y)), f64(z)))
+  }
+  \eprint("sdf_eval: unknown shape kind {}\n", k)
+  ex(1)
+  ^ 0.0
+}
+
+; the noise of node id at a point, on its child's value dn
+@ sdf_eval_noise (s *%Sdf, id s64, dn f64, x f32, y f32, z f32) f32 {
+  $ o s64 = (id * 8)
+  $ amp f64 = f64(s.pr.p[o])
+  $ sz f64 = f64(s.pr.p[o + 1])
+  $ nv f64 = sdf_vnoise(f64(x) / sz, f64(y) / sz, f64(z) / sz, s64(s.pr.p[o + 2]))
+  ^ f32((dn + (amp * nv)) / (1.0 + ((amp * 6.5) / sz)))
+}
+
+@ sdf_eval_special (s *%Sdf, id s64, x f32, y f32, z f32, sk *u8) f32 {
+  $ k s64 = s.kind.p[id]
+  $ ca s64 = s.ca.p[id]
+  ? k == SDF_DIFF {
+    ^ sdf_fmax(sdf_evalm(s, ca, x, y, z, sk), -sdf_evalm(s, s.cb.p[id], x, y, z, sk))
+  }
+  ? k == SDF_HOLLOW {
+    $ dh f32 = sdf_evalm(s, ca, x, y, z, sk)
+    ^ sdf_fmax(dh, -(dh + s.pr.p[id * 8]))
+  }
+  ? k == SDF_NOISE {
+    ^ sdf_eval_noise(s, id, f64(sdf_evalm(s, ca, x, y, z, sk)), x, y, z)
+  }
+  ^ sdf_eval_solid(s, id, x, y, z)
+}
+
+; Share the node walk and arithmetic between a point and a four-point row packet.
+; The walk below calls itself once a level of the tree, on a worker's small stack. So it holds nothing but the joins, and
+; every formula is in a helper that is gone again before the next level.
+
+; the node to evaluate for id: a join whose other child cannot count here (the skip mask sk, sdf_prepare) is its one child
+@ sdf_packet_at (s *%Sdf, id s64, sk *u8) s64 {
+  ? sk == *u8(0) {
+    ^ id
+  }
+  $~ at s64 = id
+  * ((s.kind.p[at] == SDF_UNION) || (s.kind.p[at] == SDF_SMOOTH)) && (sk[at] != 0) {
+    ? sk[at] == 1 {
+      at = s.ca.p[at]
+    } : {
+      at = s.cb.p[at]
+    }
+  }
+  ^ at
+}
+
+; the smooth union of two values by blend k (mm)
+@ sdf_packet_blend<T> (va T, vb T, k f32) T {
+  ? k <= 0.0 {
+    ^ \vmin(va, vb)
+  }
+  $~ h T = (0.5 + (((0.5 * (vb - va))) / T(k)))
+  h = \vmin(\vmax(h, T(0.0)), 1.0)
+  $ mixed T = ((vb * (1.0 - h)) + (va * h))
+  ^ mixed - (((T(k) * h) * (1.0 - h)))
+}
+
+; the shapes with a packet formula: a node with no child
+@ sdf_packet_leaf<T> (s *%Sdf, id s64, x T, y T, z T, sk *u8, round @(*%Sdf, s64, *f32, *f32, *f32, *f32) v) T {
+  $ k s64 = s.kind.p[id]
+  $ o s64 = (id * 8)
+  $ p0 f32 = s.pr.p[o]
+  $ p1 f32 = s.pr.p[o + 1]
+  $ p2 f32 = s.pr.p[o + 2]
+  ? k == SDF_SPHERE {
+    ^ sdf_packet_len3(x, y, z - T(p0)) - T(p0)
+  }
+  ? k == SDF_BOX {
+    $ qx T = (sdf_packet_abs(x) - T(p0))
+    $ qy T = (sdf_packet_abs(y) - T(p1))
+    $ qz T = (sdf_packet_abs(z - T(p2)) - T(p2))
+    $ ox T = \vmax(qx, T(0.0))
+    $ oy T = \vmax(qy, T(0.0))
+    $ oz T = \vmax(qz, T(0.0))
+    $ inner T = \vmin(\vmax(qx, \vmax(qy, qz)), T(0.0))
+    ^ sdf_packet_len3(ox, oy, oz) + inner
+  }
+  ? k == SDF_CYL {
+    $ dr T = (sdf_packet_len2(x, y) - T(p0))
+    $ dz T = (sdf_packet_abs(z - T(p1)) - T(p1))
+    $ inner T = \vmin(\vmax(dr, dz), T(0.0))
+    ^ sdf_packet_len2(\vmax(dr, T(0.0)), \vmax(dz, T(0.0))) + inner
+  }
+  ? k == SDF_TORUS {
+    ^ sdf_packet_len2(sdf_packet_len2(x, y) - T(p0), z - T(p1)) - T(p1)
+  }
+  ? k == SDF_CAPSULE {
+    $ p3 f32 = s.pr.p[o + 3]
+    $ p4 f32 = s.pr.p[o + 4]
+    $ p5 f32 = s.pr.p[o + 5]
+    $ p6 f32 = s.pr.p[o + 6]
+    $ bx f32 = (p3 - p0)
+    $ by f32 = (p4 - p1)
+    $ bz f32 = (p5 - p2)
+    $ px T = (x - T(p0))
+    $ py T = (y - T(p1))
+    $ pz T = (z - T(p2))
+    $ bb f32 = (((bx * bx) + (by * by)) + (bz * bz))
+    $~ h T = T(0.0)
+    ? bb > 0.0 {
+      h = ((((px * T(bx)) + (py * T(by))) + (pz * T(bz))) / T(bb))
+    }
+    h = \vmin(\vmax(h, T(0.0)), 1.0)
+    ^ sdf_packet_len3(px - (T(bx) * h), py - (T(by) * h), pz - (T(bz) * h)) - T(p6)
+  }
+  ? k == SDF_ELLIPSOID {
+    $ ex T = (x / T(p0))
+    $ ey T = (y / T(p1))
+    $ ez T = ((z - T(p2)) / T(p2))
+    ^ ((sdf_packet_len3(ex, ey, ez) - 1.0) * T(sdf_fmin(p0, sdf_fmin(p1, p2))))
+  }
+  ? k == SDF_RCONE {
+    ^ sdf_round_points(s, o, x, y, z, round)
+  }
+  ? k == SDF_RBOX {
+    $ p3 f32 = s.pr.p[o + 3]
+    $ qx T = (sdf_packet_abs(x) - T(p0 - p3))
+    $ qy T = (sdf_packet_abs(y) - T(p1 - p3))
+    $ qz T = (sdf_packet_abs(z - T(p2)) - T(p2 - p3))
+    $ ox T = \vmax(qx, T(0.0))
+    $ oy T = \vmax(qy, T(0.0))
+    $ oz T = \vmax(qz, T(0.0))
+    $ inner T = \vmin(\vmax(qx, \vmax(qy, qz)), T(0.0))
+    ^ ((sdf_packet_len3(ox, oy, oz) + inner) - T(p3))
+  }
+  ; Types without a packet formula are evaluated by the one-point dispatcher.
+  ^ sdf_eval_fallback(s, id, x, y, z, sk)
+}
+
+; the nodes with one child
+@ sdf_packet_wrap<T> (s *%Sdf, id s64, x T, y T, z T, sk *u8, round @(*%Sdf, s64, *f32, *f32, *f32, *f32) v) T {
+  $ k s64 = s.kind.p[id]
+  $ ca s64 = s.ca.p[id]
+  $ o s64 = (id * 8)
+  $ p0 f32 = s.pr.p[o]
+  $ p1 f32 = s.pr.p[o + 1]
+  $ p2 f32 = s.pr.p[o + 2]
+  ? k == SDF_MOVE {
+    ^ sdf_eval_packet(s, ca, x - T(p0), y - T(p1), z - T(p2), sk, round)
+  }
+  ? k == SDF_ROTX {
+    ^ sdf_eval_packet(s, ca, x, ((T(p0) * y) + (T(p1) * z)), ((T(p0) * z) - (T(p1) * y)), sk, round)
+  }
+  ? k == SDF_ROTY {
+    ^ sdf_eval_packet(s, ca, ((T(p0) * x) - (T(p1) * z)), y, ((T(p1) * x) + (T(p0) * z)), sk, round)
+  }
+  ? k == SDF_ROTZ {
+    ^ sdf_eval_packet(s, ca, ((T(p0) * x) + (T(p1) * y)), ((T(p0) * y) - (T(p1) * x)), z, sk, round)
+  }
+  ? k == SDF_SHELL {
+    $ dd T = sdf_eval_packet(s, ca, x, y, z, sk, round)
+    ^ (sdf_packet_abs(dd) - T(p0 / 2.0))
+  }
+  ? k == SDF_MIRROR {
+    ^ sdf_eval_packet(s, ca, sdf_packet_abs(x), y, z, sk, round)
+  }
+  ? k == SDF_OFFSET {
+    ^ sdf_eval_packet(s, ca, x, y, z, sk, round) - T(p0)
+  }
+  ? k == SDF_SCALE {
+    $ sv T = sdf_eval_packet(s, ca, x / T(p0), y / T(p0), z / T(p0), sk, round)
+    ^ sv * T(p0)
+  }
+  ? k == SDF_SQUASH {
+    $ kmin f32 = sdf_fmin(p0, sdf_fmin(p1, p2))
+    $ sq T = sdf_eval_packet(s, ca, x / T(p0), y / T(p1), z / T(p2), sk, round)
+    ^ sq * T(kmin)
+  }
+  ; Types without a packet formula are evaluated by the one-point dispatcher.
+  ^ sdf_eval_fallback(s, id, x, y, z, sk)
+}
+
+@ sdf_eval_packet<T> (s *%Sdf, id s64, x T, y T, z T, sk *u8, round @(*%Sdf, s64, *f32, *f32, *f32, *f32) v) T {
+  $ at s64 = sdf_packet_at(s, id, sk)
+  $ k s64 = s.kind.p[at]
+  ? sdf_isleaf(k) {
+    ^ sdf_packet_leaf(s, at, x, y, z, sk, round)
+  }
+  ? (k == SDF_UNION) || (k == SDF_SMOOTH) || (k == SDF_INTER) {
+    $ va T = sdf_eval_packet(s, s.ca.p[at], x, y, z, sk, round)
+    $ vb T = sdf_eval_packet(s, s.cb.p[at], x, y, z, sk, round)
+    ? k == SDF_UNION {
+      ^ \vmin(va, vb)
+    }
+    ? k == SDF_INTER {
+      ^ \vmax(va, vb)
+    }
+    ? k == SDF_SMOOTH {
+      ^ sdf_packet_blend(va, vb, s.pr.p[at * 8])
+    }
+  }
+  ^ sdf_packet_wrap(s, at, x, y, z, sk, round)
+}
+
+; ---- meshing ----------------------------------------------------------------
+
+; a grid of cx by cy by cz cells over [minx, minx + cx*cell] and so on; cell values are kept
+%SdfGrid {
+  cx s64,
+  cy s64,
+  cz s64,
+  vals *f32,
+  evid *s64,
+  edge_base s64,
+  keys *%Vec<s64>,
+  minx f32,
+  miny f32,
+  minz f32,
+  cell f32
+}
+
+; index of a grid point (cx+1 by cy+1 by cz+1 points)
+@ sdf_pi (g *%SdfGrid, i s64, j s64, k s64) s64 {
+  ^ i + ((g.cx + 1) * (j + ((g.cy + 1) * k)))
+}
+
+; The cube's twelve edges. Edge e runs from corner SDF_EDGE_A[e] to corner SDF_EDGE_B[e]; corners
+; are numbered by bits (x is bit 0, y bit 1, z bit 2). Edges 0-3 run along x, 4-7 along y, 8-11
+; along z. Each edge lies on two of the six faces, listed in SDF_EDGE_F. Faces are numbered
+; x=0, x=1, y=0, y=1, z=0, z=1 (the odd ones are on the + side of their axis).
+$ SDF_EDGE_A [12]s64 = [0, 2, 4, 6, 0, 1, 4, 5, 0, 1, 2, 3]
+$ SDF_EDGE_B [12]s64 = [1, 3, 5, 7, 2, 3, 6, 7, 4, 5, 6, 7]
+$ SDF_EDGE_F [24]s64 = [2, 4, 3, 4, 2, 5, 3, 5, 0, 4, 1, 4, 0, 5, 1, 5, 0, 2, 1, 2, 0, 3, 1, 3]
+
+; Each face has four corners in cyclic order (SDF_FACE_C), and SDF_FACE_E[f*4+t] is the edge
+; from corner t to corner t+1. SDF_FACE_S lists the corners in ascending order. A face's values
+; are summed in that order, so the two cells that share the face get bit-for-bit the same sum.
+$ SDF_FACE_C [24]s64 = [0, 2, 6, 4, 1, 3, 7, 5, 0, 1, 5, 4, 2, 3, 7, 6, 0, 1, 3, 2, 4, 5, 7, 6]
+$ SDF_FACE_E [24]s64 = [4, 10, 6, 8, 5, 11, 7, 9, 0, 9, 2, 8, 1, 11, 3, 10, 0, 5, 1, 4, 2, 7, 3, 6]
+$ SDF_FACE_S [24]s64 = [0, 2, 4, 6, 1, 3, 5, 7, 0, 1, 4, 5, 2, 3, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]
+
+; the nearest a crossing may sit to a grid corner, as a fraction of the edge
+$$ SDF_T_MIN f64 = 0.001
+
+; ---- culling and pruning ------------------------------------------------------
+; The fill is exact: the mesh is the same as when every point is evaluated, only faster. The grid is
+; cut into blocks of SDF_BLK cells. Culling: the root's distance d at a block's center, against the
+; block's half-diagonal r. The root is 1-Lipschitz, so when |d| > r every point of the block has the
+; sign of d and no cell in it can hold a crossing: the block gets d at its points and is not
+; evaluated. The other blocks are active: each point is evaluated, but with pruning. Every node has
+; a box over the block and bounds lb <= value <= ub on its value there. A union or smooth union
+; skips a child that cannot be its result anywhere in the block.
+
+$$ SDF_BLK s64 = 8
+; slack in mm on every bound and test: far more than the rounding in f32 sums
+$$ SDF_MARGIN f64 = 0.05
+
+; the work arrays of one fill, one entry per node (six numbers per node for the boxes)
+%SdfWork {
+  n s64,
+  lo *f64,
+  fr *f64,
+  ok *u8,
+  sk *u8,
+  lb *f64,
+  ub *f64
+}
+
+@ sdf_dmin (a f64, b f64) f64 {
+  ? a < b {
+    ^ a
+  }
+  ^ b
+}
+
+@ sdf_dmax (a f64, b f64) f64 {
+  ? a > b {
+    ^ a
+  }
+  ^ b
+}
+
+; the box of leaf id in its own frame, into w.lo: min x, y, z then max x, y, z
+@ sdf_leafbox (s *%Sdf, w *%SdfWork, id s64) v {
+  $ k s64 = s.kind.p[id]
+  $ o s64 = (id * 8)
+  $ p0 f64 = f64(s.pr.p[o])
+  $ p1 f64 = f64(s.pr.p[o + 1])
+  $ p2 f64 = f64(s.pr.p[o + 2])
+  $~ x0 f64 = -p0
+  $~ x1 f64 = p0
+  $~ y0 f64 = -p0
+  $~ y1 f64 = p0
+  $~ z0 f64 = 0.0
+  $~ z1 f64 = (2.0 * p0)
+  ? (k == SDF_BOX) || (k == SDF_RBOX) || (k == SDF_ELLIPSOID) {
+    y0 = -p1
+    y1 = p1
+    z1 = (2.0 * p2)
+  } : ? k == SDF_CYL {
+    z1 = (2.0 * p1)
+  } : ? k == SDF_TORUS {
+    x0 = -(p0 + p1)
+    x1 = (p0 + p1)
+    y0 = x0
+    y1 = x1
+    z1 = (2.0 * p1)
+  } : ? k == SDF_CONE {
+    $ rm f64 = sdf_dmax(p0, p1)
+    x0 = -rm
+    x1 = rm
+    y0 = -rm
+    y1 = rm
+    z1 = (2.0 * p2)
+  } : ? k == SDF_LATHE {
+    x0 = -p2
+    x1 = p2
+    y0 = -p2
+    y1 = p2
+    z1 = f64(s.pr.p[o + 3])
+  } : ? (k == SDF_CAPSULE) || (k == SDF_RCONE) {
+    $ bx f64 = f64(s.pr.p[o + 3])
+    $ by f64 = f64(s.pr.p[o + 4])
+    $ bz f64 = f64(s.pr.p[o + 5])
+    $~ r f64 = f64(s.pr.p[o + 6])
+    ? k == SDF_RCONE {
+      r = sdf_dmax(r, f64(s.pr.p[o + 7]))
+    }
+    x0 = (sdf_dmin(p0, bx) - r)
+    x1 = (sdf_dmax(p0, bx) + r)
+    y0 = (sdf_dmin(p1, by) - r)
+    y1 = (sdf_dmax(p1, by) + r)
+    z0 = (sdf_dmin(p2, bz) - r)
+    z1 = (sdf_dmax(p2, bz) + r)
+  }
+  $ at s64 = (id * 6)
+  w.lo[at] = x0
+  w.lo[at + 1] = y0
+  w.lo[at + 2] = z0
+  w.lo[at + 3] = x1
+  w.lo[at + 4] = y1
+  w.lo[at + 5] = z1
+}
+
+; widen node c's box in this block to hold box b (six numbers, as above)
+@ sdf_grow (w *%SdfWork, c s64, b *f64) v {
+  $ o s64 = (c * 6)
+  ? w.ok[c] == 0 {
+    w.ok[c] = 1
+    * t 0 6 {
+      w.fr[o + t] = b[t]
+    }
+    ^
+  }
+  * t 0 3 {
+    w.fr[o + t] = sdf_dmin(w.fr[o + t], b[t])
+    w.fr[o + t + 3] = sdf_dmax(w.fr[o + t + 3], b[t + 3])
+  }
+}
+
+; widen node c's box by the box of the linear map m (nine numbers, row by row) applied to box q
+@ sdf_grow_lin (w *%SdfWork, c s64, q *f64, m *f64) v {
+  $~ out [6]f64
+  * r 0 3 {
+    $~ lo f64 = 0.0
+    $~ hi f64 = 0.0
+    * j 0 3 {
+      $ a f64 = (m[(r * 3) + j] * q[j])
+      $ b f64 = (m[(r * 3) + j] * q[j + 3])
+      lo += sdf_dmin(a, b)
+      hi += sdf_dmax(a, b)
+    }
+    out[r] = lo
+    out[r + 3] = hi
+  }
+  sdf_grow(w, c, out)
+}
+
+; give each child of node c its box: the box of c's own box mapped into the child's frame
+@ sdf_kids (s *%Sdf, w *%SdfWork, c s64) v {
+  $ k s64 = s.kind.p[c]
+  $ o s64 = (c * 8)
+  $ a s64 = s.ca.p[c]
+  $ b s64 = s.cb.p[c]
+  $~ q [6]f64
+  * t 0 6 {
+    q[t] = w.fr[(c * 6) + t]
+  }
+  ? sdf_isleaf(k) {
+    ^
+  }
+  ? (k == SDF_UNION) || (k == SDF_DIFF) || (k == SDF_INTER) || (k == SDF_SMOOTH) {
+    sdf_grow(w, a, q)
+    sdf_grow(w, b, q)
+    ^
+  }
+  ? k == SDF_MOVE {
+    $ dx f64 = f64(s.pr.p[o])
+    $ dy f64 = f64(s.pr.p[o + 1])
+    $ dz f64 = f64(s.pr.p[o + 2])
+    $~ m [6]f64
+    m[0] = (q[0] - dx)
+    m[1] = (q[1] - dy)
+    m[2] = (q[2] - dz)
+    m[3] = (q[3] - dx)
+    m[4] = (q[4] - dy)
+    m[5] = (q[5] - dz)
+    sdf_grow(w, a, m)
+    ^
+  }
+  ? (k == SDF_ROTX) || (k == SDF_ROTY) || (k == SDF_ROTZ) {
+    $ cs f64 = f64(s.pr.p[o])
+    $ sn f64 = f64(s.pr.p[o + 1])
+    $~ mtx [9]f64
+    * t 0 9 {
+      mtx[t] = 0.0
+    }
+    ? k == SDF_ROTX {
+      mtx[0] = 1.0
+      mtx[4] = cs
+      mtx[5] = sn
+      mtx[7] = -sn
+      mtx[8] = cs
+    } : ? k == SDF_ROTY {
+      mtx[0] = cs
+      mtx[2] = -sn
+      mtx[4] = 1.0
+      mtx[6] = sn
+      mtx[8] = cs
+    } : {
+      mtx[0] = cs
+      mtx[1] = sn
+      mtx[3] = -sn
+      mtx[4] = cs
+      mtx[8] = 1.0
+    }
+    sdf_grow_lin(w, a, q, mtx)
+    ^
+  }
+  ? k == SDF_SCALE {
+    $ kf f64 = f64(s.pr.p[o])
+    $~ m [6]f64
+    * t 0 6 {
+      m[t] = (q[t] / kf)
+    }
+    sdf_grow(w, a, m)
+    ^
+  }
+  ; shell, noise and hollow evaluate the child at the same points
+  ? (k == SDF_SHELL) || (k == SDF_NOISE) || (k == SDF_HOLLOW) {
+    sdf_grow(w, a, q)
+    ^
+  }
+  ; offset: the child's surface can lie up to max(t, 0) outside this box, so the child's box grows by that
+  ? k == SDF_OFFSET {
+    $ g f64 = sdf_dmax(f64(s.pr.p[o]), 0.0)
+    $~ m [6]f64
+    * t 0 3 {
+      m[t] = (q[t] - g)
+      m[t + 3] = (q[t + 3] + g)
+    }
+    sdf_grow(w, a, m)
+    ^
+  }
+  ; mirror: the child sees |x|, so its box is the block's x range folded onto x >= 0
+  ? k == SDF_MIRROR {
+    $~ m [6]f64
+    * t 0 6 {
+      m[t] = q[t]
+    }
+    ? q[0] >= 0.0 {
+      m[0] = q[0]
+      m[3] = q[3]
+    } : ? q[3] <= 0.0 {
+      m[0] = -q[3]
+      m[3] = -q[0]
+    } : {
+      m[0] = 0.0
+      m[3] = sdf_dmax(-q[0], q[3])
+    }
+    sdf_grow(w, a, m)
+    ^
+  }
+  ; squash: each axis divided by its scale
+  ? k == SDF_SQUASH {
+    $ sx f64 = f64(s.pr.p[o])
+    $ sy f64 = f64(s.pr.p[o + 1])
+    $ sz f64 = f64(s.pr.p[o + 2])
+    $~ m [6]f64
+    m[0] = (q[0] / sx)
+    m[1] = (q[1] / sy)
+    m[2] = (q[2] / sz)
+    m[3] = (q[3] / sx)
+    m[4] = (q[4] / sy)
+    m[5] = (q[5] / sz)
+    sdf_grow(w, a, m)
+    ^
+  }
+  \eprint("sdf_kids: unknown shape kind {}\n", k)
+  ex(1)
+}
+
+; the bounds lb <= value <= ub of node c over its box. Children have lower ids, so are done first.
+@ sdf_bound (s *%Sdf, w *%SdfWork, c s64) v {
+  $ k s64 = s.kind.p[c]
+  $ a s64 = s.ca.p[c]
+  $ b s64 = s.cb.p[c]
+  $ o s64 = (c * 8)
+  $ fo s64 = (c * 6)
+  $ hx f64 = (w.fr[fo + 3] - w.fr[fo])
+  $ hy f64 = (w.fr[fo + 4] - w.fr[fo + 1])
+  $ hz f64 = (w.fr[fo + 5] - w.fr[fo + 2])
+  $ rad f64 = (0.5 * \sqrt(((hx * hx) + (hy * hy)) + (hz * hz)))
+  ? sdf_isleaf(k) {
+    ; a leaf: its value at the center, +- the half-diagonal, and the gap from the box to the leaf
+    $ cx f32 = f32(0.5 * (w.fr[fo] + w.fr[fo + 3]))
+    $ cy f32 = f32(0.5 * (w.fr[fo + 1] + w.fr[fo + 4]))
+    $ cz f32 = f32(0.5 * (w.fr[fo + 2] + w.fr[fo + 5]))
+    $ v f64 = f64(sdf_eval(s, c, cx, cy, cz))
+    $ gx f64 = sdf_dmax(0.0, sdf_dmax(w.lo[fo] - w.fr[fo + 3], w.fr[fo] - w.lo[fo + 3]))
+    $ gy f64 = sdf_dmax(0.0, sdf_dmax(w.lo[fo + 1] - w.fr[fo + 4], w.fr[fo + 1] - w.lo[fo + 4]))
+    $ gz f64 = sdf_dmax(0.0, sdf_dmax(w.lo[fo + 2] - w.fr[fo + 5], w.fr[fo + 2] - w.lo[fo + 5]))
+    $ gap f64 = \sqrt(((gx * gx) + (gy * gy)) + (gz * gz))
+    ; the gap is a lower bound only when the block lies clear of the leaf's box (gap > 0), and only
+    ; for an exact distance: the ellipsoid underestimates, so it gets no gap
+    $~ lbv f64 = (v - rad)
+    ? (gap > 0.0) && (k != SDF_ELLIPSOID) {
+      lbv = sdf_dmax(lbv, gap)
+    }
+    w.lb[c] = lbv
+    w.ub[c] = (v + rad)
+    ^
+  }
+  ? k == SDF_SHELL {
+    ; |d_a| over the child's bounds: the child's values are all above, all below, or straddle zero
+    $ hf f64 = (0.5 * f64(s.pr.p[o]))
+    $~ mlo f64 = 0.0
+    $~ mhi f64 = 0.0
+    ? w.lb[a] > 0.0 {
+      mlo = w.lb[a]
+      mhi = w.ub[a]
+    } : ? w.ub[a] < 0.0 {
+      mlo = -w.ub[a]
+      mhi = -w.lb[a]
+    } : {
+      mhi = sdf_dmax(-w.lb[a], w.ub[a])
+    }
+    w.lb[c] = (mlo - hf)
+    w.ub[c] = (mhi - hf)
+    ^
+  }
+  ? k == SDF_NOISE {
+    ; the noise lies in [-1, 1), so the value lies within amp either side of the child's, over K
+    $ amp f64 = f64(s.pr.p[o])
+    $ kf f64 = (1.0 + ((amp * 6.5) / f64(s.pr.p[o + 1])))
+    w.lb[c] = ((w.lb[a] - amp) / kf)
+    w.ub[c] = ((w.ub[a] + amp) / kf)
+    ^
+  }
+  ? k == SDF_OFFSET {
+    ; the value is d - t: the child's bounds, shifted by -t
+    $ tt f64 = f64(s.pr.p[o])
+    w.lb[c] = (w.lb[a] - tt)
+    w.ub[c] = (w.ub[a] - tt)
+    ^
+  }
+  ? k == SDF_HOLLOW {
+    ; max(d, -(d + wall)) over the child's bounds
+    $ ww f64 = f64(s.pr.p[o])
+    w.lb[c] = sdf_dmax(w.lb[a], -(w.ub[a] + ww))
+    w.ub[c] = sdf_dmax(w.ub[a], -(w.lb[a] + ww))
+    ^
+  }
+  ? k == SDF_UNION {
+    w.lb[c] = sdf_dmin(w.lb[a], w.lb[b])
+    w.ub[c] = sdf_dmin(w.ub[a], w.ub[b])
+    ? w.lb[b] >= (w.ub[a] + SDF_MARGIN) {
+      w.sk[c] = 1
+    } : ? w.lb[a] >= (w.ub[b] + SDF_MARGIN) {
+      w.sk[c] = 2
+    }
+    ^
+  }
+  ? k == SDF_SMOOTH {
+    ; a smooth union is at most min(a, b) and at least min(a, b) - k/4; if b >= a + k it is a
+    $ kk f64 = f64(s.pr.p[o])
+    $~ thr f64 = SDF_MARGIN
+    $~ slack f64 = 0.0
+    ? kk > 0.0 {
+      thr = (thr + kk)
+      slack = (kk * 0.25)
+    }
+    w.lb[c] = (sdf_dmin(w.lb[a], w.lb[b]) - slack)
+    w.ub[c] = sdf_dmin(w.ub[a], w.ub[b])
+    ? w.lb[b] >= (w.ub[a] + thr) {
+      w.sk[c] = 1
+    } : ? w.lb[a] >= (w.ub[b] + thr) {
+      w.sk[c] = 2
+    }
+    ^
+  }
+  ? k == SDF_INTER {
+    w.lb[c] = sdf_dmax(w.lb[a], w.lb[b])
+    w.ub[c] = sdf_dmax(w.ub[a], w.ub[b])
+    ^
+  }
+  ? k == SDF_DIFF {
+    w.lb[c] = sdf_dmax(w.lb[a], -w.ub[b])
+    w.ub[c] = sdf_dmax(w.ub[a], -w.lb[b])
+    ^
+  }
+  ? k == SDF_SCALE {
+    $ kf f64 = f64(s.pr.p[o])
+    w.lb[c] = (kf * w.lb[a])
+    w.ub[c] = (kf * w.ub[a])
+    ^
+  }
+  ; move, rotations and mirror: the same bounds as the child
+  ? (k == SDF_MOVE) || (k == SDF_ROTX) || (k == SDF_ROTY) || (k == SDF_ROTZ) || (k == SDF_MIRROR) {
+    w.lb[c] = w.lb[a]
+    w.ub[c] = w.ub[a]
+    ^
+  }
+  ; squash: the child's bounds times the smallest scale
+  ? k == SDF_SQUASH {
+    $ sx f64 = f64(s.pr.p[o])
+    $ sy f64 = f64(s.pr.p[o + 1])
+    $ sz f64 = f64(s.pr.p[o + 2])
+    $ mn f64 = fmin(sx, fmin(sy, sz))
+    w.lb[c] = (mn * w.lb[a])
+    w.ub[c] = (mn * w.ub[a])
+    ^
+  }
+  \eprint("sdf_bound: unknown shape kind {}\n", k)
+  ex(1)
+}
+
+; set up the boxes and bounds of every node for the block with box b (world mm). Going down from
+; the root, a node's box is widened by each parent's box (a node may have several parents); going
+; up from the lowest id, each bound comes from the children's bounds.
+@ sdf_prepare (s *%Sdf, w *%SdfWork, root s64, b *f64) v {
+  * i 0 w.n {
+    w.ok[i] = 0
+    w.sk[i] = 0
+  }
+  sdf_grow(w, root, b)
+  * t 0 w.n {
+    $ c s64 = ((w.n - 1) - t)
+    ? w.ok[c] == 1 {
+      sdf_kids(s, w, c)
+    }
+  }
+  * c 0 w.n {
+    ? w.ok[c] == 1 {
+      sdf_bound(s, w, c)
+    }
+  }
+}
+
+; number of blocks along an axis of n cells
+@ sdf_nblk (n s64) s64 {
+  ^ ((n + SDF_BLK) - 1) / SDF_BLK
+}
+
+; the grid points of block (bi, bj, bk): r gets the first and last index on each axis (x, y, z),
+; and b the block's box in world mm (min x, y, z then max x, y, z)
+@ sdf_blk_span (g *%SdfGrid, bi s64, bj s64, bk s64, r *s64, b *f64) v {
+  r[0] = (bi * SDF_BLK)
+  r[1] = ((bi * SDF_BLK) + SDF_BLK)
+  ? r[1] > g.cx {
+    r[1] = g.cx
+  }
+  r[2] = (bj * SDF_BLK)
+  r[3] = ((bj * SDF_BLK) + SDF_BLK)
+  ? r[3] > g.cy {
+    r[3] = g.cy
+  }
+  r[4] = (bk * SDF_BLK)
+  r[5] = ((bk * SDF_BLK) + SDF_BLK)
+  ? r[5] > g.cz {
+    r[5] = g.cz
+  }
+  b[0] = (f64(g.minx) + (f64(r[0]) * f64(g.cell)))
+  b[1] = (f64(g.miny) + (f64(r[2]) * f64(g.cell)))
+  b[2] = (f64(g.minz) + (f64(r[4]) * f64(g.cell)))
+  b[3] = (f64(g.minx) + (f64(r[1]) * f64(g.cell)))
+  b[4] = (f64(g.miny) + (f64(r[3]) * f64(g.cell)))
+  b[5] = (f64(g.minz) + (f64(r[5]) * f64(g.cell)))
+}
+
+; pass one for a block: culled, it gets d at its grid points; otherwise it is active (act = 1)
+@ sdf_block_active (s *%Sdf, root s64, b *f64, distance *f32) b {
+  $ cx f64 = (0.5 * (b[0] + b[3]))
+  $ cy f64 = (0.5 * (b[1] + b[4]))
+  $ cz f64 = (0.5 * (b[2] + b[5]))
+  $ dx f64 = (b[3] - b[0])
+  $ dy f64 = (b[4] - b[1])
+  $ dz f64 = (b[5] - b[2])
+  $ rad f64 = (0.5 * \sqrt(((dx * dx) + (dy * dy)) + (dz * dz)))
+  $ d f32 = sdf_eval(s, root, f32(cx), f32(cy), f32(cz))
+  distance[0] = d
+  ^ !(fabs(f64(d)) > (rad + SDF_MARGIN))
+}
+
+@ sdf_cull (s *%Sdf, root s64, g *%SdfGrid, act *u8, bid s64, r *s64, b *f64) v {
+  $~ d f32
+  ? !sdf_block_active(s, root, b, &d) {
+    act[bid] = 0
+    $ k0 s64 = r[4]
+    $ k1 s64 = (r[5] + 1)
+    $ j0 s64 = r[2]
+    $ j1 s64 = (r[3] + 1)
+    $ i0 s64 = r[0]
+    $ i1 s64 = (r[1] + 1)
+    * k k0 k1 {
+      * j j0 j1 {
+        * i i0 i1 {
+          g.vals[sdf_pi(g, i, j, k)] = d
+        }
+      }
+    }
+  } : {
+    act[bid] = 1
+  }
+}
+
+@ sdf_row_scalar (s *%Sdf, root s64, g *%SdfGrid, sk *u8, at s64, i0 s64, i1 s64, y f32, z f32) v {
+  * i i0 i1 {
+    $ x f32 = (g.minx + (f32(i) * g.cell))
+    g.vals[at + (i - i0)] = sdf_evalm(s, root, x, y, z, sk)
+  }
+  ^
+}
+
+@ sdf_row_packed (s *%Sdf, root s64, g *%SdfGrid, sk *u8, at s64, i0 s64, i1 s64, y f32, z f32) v {
+  $~ xs [4]f32
+  $~ i s64 = i0
+  $~ dst s64 = at
+  $ vy f32x4 = f32x4(y)
+  $ vz f32x4 = f32x4(z)
+  * (i + 4) <= i1 {
+    * lane 0 4 {
+      xs[lane] = (g.minx + (f32(i + lane) * g.cell))
+    }
+    $ ds f32x4 = sdf_eval_packet(s, root, (*f32x4(&xs[0]))', vy, vz, sk, @sdf_round_wide)
+    $ d0 f32 = \vget(ds, 0)
+    $ d1 f32 = \vget(ds, 1)
+    $ d2 f32 = \vget(ds, 2)
+    $ d3 f32 = \vget(ds, 3)
+    ? (d0 == d0) && (d1 == d1) && (d2 == d2) && (d3 == d3) {
+      (*f32x4(g.vals + dst))' = ds
+    } : {
+      ; Use the scalar evaluator's NaN result bits.
+      sdf_row_scalar(s, root, g, sk, dst, i, i + 4, y, z)
+    }
+    dst += 4
+    i += 4
+  }
+  sdf_row_scalar(s, root, g, sk, dst, i, i1, y, z)
+  ^
+}
+
+; pass two for an active block: every grid point, exact (with pruning when cull is on)
+@ sdf_fill_block (s *%Sdf, root s64, g *%SdfGrid, w *%SdfWork, cull s64, r *s64, b *f64, row @(*%Sdf, s64, *%SdfGrid, *u8, s64, s64, s64, f32, f32) v) v {
+  $ i0 s64 = r[0]
+  $ i1 s64 = r[1] + 1
+  $ j0 s64 = r[2]
+  $ j1 s64 = r[3] + 1
+  $ k0 s64 = r[4]
+  $ k1 s64 = r[5] + 1
+  $~ skp *u8 = *u8(0)
+  ? cull != 0 {
+    sdf_prepare(s, w, root, b)
+    skp = w.sk
+  }
+  * k k0 k1 {
+    $ z f32 = (g.minz + (f32(k) * g.cell))
+    * j j0 j1 {
+      $ y f32 = (g.miny + (f32(j) * g.cell))
+      row(s, root, g, skp, sdf_pi(g, i0, j, k), i0, i1, y, z)
+    }
+  }
+}
+
+; The grid values: culled blocks first (their placeholders), then the active blocks, exact, so an
+; exact value is never overwritten by a placeholder. act (one byte per block) says which are active.
+@ sdf_fill (s *%Sdf, root s64, g *%SdfGrid, w *%SdfWork, act *u8, cull s64, row @(*%Sdf, s64, *%SdfGrid, *u8, s64, s64, s64, f32, f32) v) v {
+  $ nbx s64 = sdf_nblk(g.cx)
+  $ nby s64 = sdf_nblk(g.cy)
+  $ nbz s64 = sdf_nblk(g.cz)
+  $~ b [6]f64
+  $~ r [6]s64
+  * bk 0 nbz {
+    * bj 0 nby {
+      * bi 0 nbx {
+        $ bid s64 = ((((bk * nby) + bj) * nbx) + bi)
+        ? cull == 0 {
+          act[bid] = 1
+        } : {
+          sdf_blk_span(g, bi, bj, bk, r, b)
+          sdf_cull(s, root, g, act, bid, r, b)
+        }
+      }
+    }
+  }
+  * bk 0 nbz {
+    * bj 0 nby {
+      * bi 0 nbx {
+        $ bid s64 = ((((bk * nby) + bj) * nbx) + bi)
+        ? act[bid] == 1 {
+          sdf_blk_span(g, bi, bj, bk, r, b)
+          sdf_fill_block(s, root, g, w, cull, r, b, row)
+        }
+      }
+    }
+  }
+}
+
+; coordinate c (0 x, 1 y, 2 z) of the crossing on edge e, t of the way from its lower corner
+@ sdf_work_new (n s64, leaf_boxes *f64) %SdfWork {
+  ^ %SdfWork{ n: n, lo: leaf_boxes, fr: *f64(new(n * 48)),
+    ok: new(n), sk: new(n), lb: *f64(new(n * 8)), ub: *f64(new(n * 8)) }
+}
+
+@ sdf_work_free (w *%SdfWork) v {
+  del(*u8(w.fr))
+  del(w.ok)
+  del(w.sk)
+  del(*u8(w.lb))
+  del(*u8(w.ub))
+  ^
+}
+
+%SdfFillJobs {
+  s *%Sdf, root s64, g *%SdfGrid, nbx s64, nby s64, nbz s64,
+  act *u8, distance *f32, work *%SdfWork, cull s64,
+  row @(*%Sdf, s64, *%SdfGrid, *u8, s64, s64, s64, f32, f32) v
+}
+
+@ sdf_parallel_cull (context s64, block s64, worker s64) b {
+  $ job *%SdfFillJobs = *%SdfFillJobs(context)
+  ? job.cull == 0 {
+    job.act[block] = 1
+    ^ 1
+  }
+  $~ r [6]s64
+  $~ box [6]f64
+  $ bi s64 = block % job.nbx
+  $ bj s64 = (block / job.nbx) % job.nby
+  $ bk s64 = block / (job.nbx * job.nby)
+  sdf_blk_span(job.g, bi, bj, bk, r, box)
+  job.act[block] = u8(sdf_block_active(job.s, job.root, box, &job.distance[block]))
+  ^ 1
+}
+
+; At each shared point, replay the serial rule: the last active block wins.
+; If none is active, the last culled block supplies the placeholder.
+@ sdf_point_owner (job *%SdfFillJobs, i s64, j s64, k s64) s64 {
+  $ hx s64 = min(i / SDF_BLK, job.nbx - 1)
+  $ hy s64 = min(j / SDF_BLK, job.nby - 1)
+  $ hz s64 = min(k / SDF_BLK, job.nbz - 1)
+  $~ x0 s64 = hx
+  $~ y0 s64 = hy
+  $~ z0 s64 = hz
+  ? (i > 0) && ((i % SDF_BLK) == 0) { x0 = (i / SDF_BLK) - 1 }
+  ? (j > 0) && ((j % SDF_BLK) == 0) { y0 = (j / SDF_BLK) - 1 }
+  ? (k > 0) && ((k % SDF_BLK) == 0) { z0 = (k / SDF_BLK) - 1 }
+  $~ z s64 = hz
+  * z >= z0 {
+    $~ y s64 = hy
+    * y >= y0 {
+      $~ x s64 = hx
+      * x >= x0 {
+        $ id s64 = ((((z * job.nby) + y) * job.nbx) + x)
+        ? job.act[id] == 1 { ^ id }
+        x -= 1
+      }
+      y -= 1
+    }
+    z -= 1
+  }
+  ^ ((((hz * job.nby) + hy) * job.nbx) + hx)
+}
+
+@ sdf_owned_row (job *%SdfFillJobs, block s64, sk *u8, i0 s64, i1 s64, j s64, k s64, y f32, z f32) v {
+  $ at s64 = sdf_pi(job.g, i0, j, k)
+  ? job.act[block] == 1 {
+    job.row(job.s, job.root, job.g, sk, at, i0, i1, y, z)
+    ^
+  }
+  $ d f32 = job.distance[block]
+  * i i0 i1 {
+    job.g.vals[at + (i - i0)] = d
+  }
+}
+
+@ sdf_parallel_fill_block (context s64, block s64, worker s64) b {
+  $ job *%SdfFillJobs = *%SdfFillJobs(context)
+  $ g *%SdfGrid = job.g
+  $~ r [6]s64
+  $~ box [6]f64
+  $ bi s64 = block % job.nbx
+  $ bj s64 = (block / job.nbx) % job.nby
+  $ bk s64 = block / (job.nbx * job.nby)
+  sdf_blk_span(g, bi, bj, bk, r, box)
+  $~ sk *u8 = *u8(0)
+  ? (job.act[block] == 1) && (job.cull != 0) {
+    $ w *%SdfWork = &job.work[worker]
+    sdf_prepare(job.s, w, job.root, box)
+    sk = w.sk
+  }
+  $ x0 s64 = r[0]
+  $ x1 s64 = r[1]
+  $ j0 s64 = r[2]
+  $ jn s64 = r[3] + 1
+  $ k0 s64 = r[4]
+  $ kn s64 = r[5] + 1
+  $ middle s64 = x0 + 1
+  ; In y and z, every interior point has the same set of neighboring
+  ; blocks. Query each low edge, interior and high edge combination once.
+  $~ owned [9]s64
+  * k k0 kn {
+    $ z f32 = g.minz + (f32(k) * g.cell)
+    $ rz s64 = s64(k != k0) + s64(k == r[5])
+    * j j0 jn {
+      $ ry s64 = s64(j != j0) + s64(j == r[3])
+      $ key s64 = (3 * rz) + ry
+      ? owned[key] == 0 {
+        $ left b = sdf_point_owner(job, x0, j, k) == block
+        $ right b = sdf_point_owner(job, x1, j, k) == block
+        $ inside b = (middle < x1) && (sdf_point_owner(job, middle, j, k) == block)
+        owned[key] = 8 + s64(left) + (2 * s64(right)) + (4 * s64(inside))
+      }
+      $ flags s64 = owned[key]
+      $ y f32 = g.miny + (f32(j) * g.cell)
+      ? (flags & 4) != 0 {
+        sdf_owned_row(job, block, sk, middle - (flags & 1), x1 + ((flags >> 1) & 1), j, k, y, z)
+      } : {
+        ? (flags & 1) != 0 { sdf_owned_row(job, block, sk, x0, x0 + 1, j, k, y, z) }
+        ? (flags & 2) != 0 { sdf_owned_row(job, block, sk, x1, x1 + 1, j, k, y, z) }
+      }
+    }
+  }
+  ^ 1
+}
+
+@ sdf_parallel_fill (s *%Sdf, root s64, g *%SdfGrid, leaf *%SdfWork, act *u8, cull s64, row @(*%Sdf, s64, *%SdfGrid, *u8, s64, s64, s64, f32, f32) v, limit s64) b {
+  $ nbx s64 = sdf_nblk(g.cx)
+  $ nby s64 = sdf_nblk(g.cy)
+  $ nbz s64 = sdf_nblk(g.cz)
+  $ count s64 = (nbx * nby * nbz)
+  $ workers s64 = parallel_worker_count(count, limit)
+  $ work *%SdfWork = *%SdfWork(new(workers * #SdfWork))
+  * i 0 workers {
+    work[i] = sdf_work_new(leaf.n, leaf.lo)
+  }
+  $ distance *f32 = *f32(new(count * 4))
+  $~ job %SdfFillJobs = %SdfFillJobs{ s: s, root: root, g: g, nbx: nbx, nby: nby, nbz: nbz,
+    act: act, distance: distance, work: work, cull: cull, row: row }
+  $~ result s64 = parallel_blocks(count, limit, s64(&job), @sdf_parallel_cull)
+  ? result == 0 {
+    result = parallel_blocks(count, limit, s64(&job), @sdf_parallel_fill_block)
+  }
+  * i 0 workers {
+    sdf_work_free(&work[i])
+  }
+  del(*u8(work))
+  del(*u8(distance))
+  ^ result == 0
+}
+
+@ sdf_lc (e s64, t f64, c s64) f64 {
+  $ base f64 = f64((SDF_EDGE_A[e] >> c) & 1)
+  ? (e / 4) == c {
+    ^ (base + t)
+  }
+  ^ base
+}
+
+; coordinate c of corner q
+@ sdf_cc (q s64, c s64) f64 {
+  ^ f64((q >> c) & 1)
+}
+
+; the end of edge e whose value is 0 or more (the outside end; an edge in use has exactly one)
+@ sdf_outside (cv *f32, e s64) s64 {
+  ? cv[SDF_EDGE_A[e]] >= 0.0 {
+    ^ SDF_EDGE_A[e]
+  }
+  ^ SDF_EDGE_B[e]
+}
+
+; Which way round the arc from crossing u to crossing w, on face f, runs. Seen from outside the
+; cube through face f, the outside of the surface must be on the left of the arc. The result is
+; positive when the arc u to w already has that. Both crossings' outside corners are used, so a
+; crossing that lies on a corner still gives the right sign.
+@ sdf_turn (cv *f32, tt *f64, u s64, w s64, f s64) f64 {
+  $ qu s64 = sdf_outside(cv, u)
+  $ qw s64 = sdf_outside(cv, w)
+  $ ux f64 = sdf_lc(u, tt[u], 0)
+  $ uy f64 = sdf_lc(u, tt[u], 1)
+  $ uz f64 = sdf_lc(u, tt[u], 2)
+  $ wx f64 = sdf_lc(w, tt[w], 0)
+  $ wy f64 = sdf_lc(w, tt[w], 1)
+  $ wz f64 = sdf_lc(w, tt[w], 2)
+  $ dx f64 = (wx - ux)
+  $ dy f64 = (wy - uy)
+  $ dz f64 = (wz - uz)
+  $ vx f64 = ((sdf_cc(qu, 0) - ux) + (sdf_cc(qw, 0) - wx))
+  $ vy f64 = ((sdf_cc(qu, 1) - uy) + (sdf_cc(qw, 1) - wy))
+  $ vz f64 = ((sdf_cc(qu, 2) - uz) + (sdf_cc(qw, 2) - wz))
+  ; the component of (d x v) along the face's normal axis
+  $~ c f64 = 0.0
+  $ ax s64 = (f / 2)
+  ? ax == 0 {
+    c = ((dy * vz) - (dz * vy))
+  } : ? ax == 1 {
+    c = ((dz * vx) - (dx * vz))
+  } : {
+    c = ((dx * vy) - (dy * vx))
+  }
+  ? (f & 1) == 1 {
+    ^ c
+  }
+  ^ -c
+}
+
+; the mesh vertex of the crossing on edge e of cell (i, j, k), t of the way along the edge. Each
+; grid edge gets one vertex, made by the first of its four cells to need it, so the cells share it
+@ sdf_cross (g *%SdfGrid, m *%Mesh, i s64, j s64, k s64, e s64, t f64) s64 {
+  $ a s64 = SDF_EDGE_A[e]
+  $ ax s64 = (e / 4)
+  $ gx s64 = (i + (a & 1))
+  $ gy s64 = (j + ((a >> 1) & 1))
+  $ gz s64 = (k + ((a >> 2) & 1))
+  $ gid s64 = ((sdf_pi(g, gx, gy, gz) * 3) + ax)
+  $ edge s64 = gid - g.edge_base
+  ? g.evid[edge] >= 0 {
+    ^ g.evid[edge]
+  }
+  $~ px f64 = f64(gx)
+  $~ py f64 = f64(gy)
+  $~ pz f64 = f64(gz)
+  ? ax == 0 {
+    px += t
+  } : ? ax == 1 {
+    py += t
+  } : {
+    pz += t
+  }
+  $ wx f64 = (f64(g.minx) + (px * f64(g.cell)))
+  $ wy f64 = (f64(g.miny) + (py * f64(g.cell)))
+  $ wz f64 = (f64(g.minz) + (pz * f64(g.cell)))
+  $ vid s64 = mesh_addv(m, f32(wx), f32(wy), f32(wz))
+  g.evid[edge] = vid
+  ? g.keys != *%Vec<s64>(0) { vpush(g.keys, gid) }
+  ^ vid
+}
+
+; Where the surface crosses face f, the arcs: each arc joins two crossings on the face. A face
+; with two crossings has one arc. With four (the face is ambiguous: its corners alternate in and
+; out), the arcs go round the outside corners when the average of the four values is inside, and
+; round the inside corners otherwise. Both cells that share the face read the same values, so
+; they agree. The arcs are written into pn: pn[f*12+e] is the crossing on the other end of
+; the arc that leaves crossing e on face f.
+@ sdf_face (cv *f32, cr *s64, pn *s64, f s64) v {
+  $~ ce [4]s64
+  $~ nc s64 = 0
+  * t 0 4 {
+    $ e s64 = SDF_FACE_E[((f * 4) + t)]
+    ? cr[e] == 1 {
+      ce[nc] = e
+      nc += 1
+    }
+  }
+  ? nc == 2 {
+    pn[(f * 12) + ce[0]] = ce[1]
+    pn[(f * 12) + ce[1]] = ce[0]
+  }
+  ? nc == 4 {
+    $~ sum f64 = 0.0
+    * q 0 4 {
+      sum += f64(cv[SDF_FACE_S[((f * 4) + q)]])
+    }
+    $ cut_out b = (sum < 0.0)
+    * t 0 4 {
+      $ c s64 = SDF_FACE_C[((f * 4) + t)]
+      ? (cv[c] >= 0.0) == cut_out {
+        $ u s64 = SDF_FACE_E[((f * 4) + ((t + 3) & 3))]
+        $ w s64 = SDF_FACE_E[((f * 4) + t)]
+        pn[(f * 12) + u] = w
+        pn[(f * 12) + w] = u
+      }
+    }
+  }
+}
+
+; One patch: the cycle of crossings that starts at e, walked round the arcs. The patch gets one
+; vertex at the middle of its crossings, and each arc gives one triangle with that vertex, so
+; the patch is a fan of triangles. The walk starts on the side that puts the outside on the left.
+@ sdf_patch (g *%SdfGrid, m *%Mesh, i s64, j s64, k s64, cv *f32, tt *f64, pn *s64, vis *s64, e s64) v {
+  $ f0 s64 = SDF_EDGE_F[(e * 2)]
+  $ f1 s64 = SDF_EDGE_F[((e * 2) + 1)]
+  $~ start s64 = f0
+  ? sdf_turn(cv, tt, e, pn[(f0 * 12) + e], f0) < 0.0 {
+    start = f1
+  }
+  $~ cyc [12]s64
+  $~ nc s64 = 0
+  $~ cur s64 = e
+  $~ f s64 = start
+  * (nc == 0) || ((cur != e) && (nc < 12)) {
+    cyc[nc] = cur
+    nc += 1
+    vis[cur] = 1
+    $ nx s64 = pn[(f * 12) + cur]
+    $~ nf s64 = SDF_EDGE_F[(nx * 2)]
+    ? nf == f {
+      nf = SDF_EDGE_F[((nx * 2) + 1)]
+    }
+    cur = nx
+    f = nf
+  }
+  $~ ids [12]s64
+  $~ sx f64 = 0.0
+  $~ sy f64 = 0.0
+  $~ sz f64 = 0.0
+  * q 0 nc {
+    ids[q] = sdf_cross(g, m, i, j, k, cyc[q], tt[cyc[q]])
+    sx += f64(m.v[(ids[q] * 3)])
+    sy += f64(m.v[((ids[q] * 3) + 1)])
+    sz += f64(m.v[((ids[q] * 3) + 2)])
+  }
+  $ cn f64 = f64(nc)
+  $ cid s64 = mesh_addv(m, f32(sx / cn), f32(sy / cn), f32(sz / cn))
+  ? g.keys != *%Vec<s64>(0) { vpush(g.keys, -1) }
+  * q 0 nc {
+    $ r s64 = ((q + 1) % nc)
+    mesh_addt(m, cid, ids[q], ids[r])
+  }
+}
+
+; the surface in cell (i, j, k): its patches, one fan each
+@ sdf_cell (g *%SdfGrid, m *%Mesh, i s64, j s64, k s64) v {
+  $~ cv [8]f32
+  $~ neg s64 = 0
+  * c 0 8 {
+    cv[c] = g.vals[sdf_pi(g, i + (c & 1), j + ((c >> 1) & 1), k + ((c >> 2) & 1))]
+    ? cv[c] < 0.0 {
+      neg += 1
+    }
+  }
+  ? (neg == 0) || (neg == 8) {
+    ^
+  }
+  $~ cr [12]s64
+  $~ tt [12]f64
+  * e 0 12 {
+    $ a s64 = SDF_EDGE_A[e]
+    $ b s64 = SDF_EDGE_B[e]
+    ? (cv[a] < 0.0) != (cv[b] < 0.0) {
+      cr[e] = 1
+      ; a value at or near zero would put the crossing on the corner, and two crossings on one
+      ; corner make a zero-area triangle, which mesh_check does not count as an edge use
+      $~ t f64 = (f64(cv[a]) / f64(cv[a] - cv[b]))
+      ? t < SDF_T_MIN {
+        t = SDF_T_MIN
+      }
+      ? t > (1.0 - SDF_T_MIN) {
+        t = (1.0 - SDF_T_MIN)
+      }
+      tt[e] = t
+    }
+  }
+  $~ pn [72]s64
+  * q 0 72 {
+    pn[q] = -1
+  }
+  * f 0 6 {
+    sdf_face(cv, cr, pn, f)
+  }
+  $~ vis [12]s64
+  * e 0 12 {
+    ? (cr[e] == 1) && (vis[e] == 0) {
+      sdf_patch(g, m, i, j, k, cv, tt, pn, vis, e)
+    }
+  }
+}
+
+@ sdf_column_sign (values *f32, at s64, row s64, plane s64) s64 {
+  $ a s64 = s64(values[at] < 0.0)
+  $ b0 s64 = s64(values[at + row] < 0.0)
+  $ c s64 = s64(values[at + plane] < 0.0)
+  $ d s64 = s64(values[(at + plane) + row] < 0.0)
+  ^ a | (b0 << 1) | (c << 2) | (d << 3)
+}
+
+; Walk cells in the original z/y/x order, skipping each inactive x run.
+@ sdf_slice (g *%SdfGrid, m *%Mesh, act *u8, nbx s64, nby s64, k s64) v {
+  $ row s64 = g.cx + 1
+  $ plane s64 = row * (g.cy + 1)
+  * j 0 g.cy {
+    $ base s64 = ((((k / SDF_BLK) * nby) + (j / SDF_BLK)) * nbx)
+    * bx 0 nbx {
+      ? act[base + bx] == 1 {
+        $ i0 s64 = bx * SDF_BLK
+        $ end s64 = min(i0 + SDF_BLK, g.cx)
+        $ base_point s64 = sdf_pi(g, 0, j, k)
+        $~ left s64 = sdf_column_sign(g.vals, base_point + i0, row, plane)
+        * i i0 end {
+          $ right s64 = sdf_column_sign(g.vals, (base_point + i) + 1, row, plane)
+          ? ((left | right) != 0) && ((left & right) != 15) {
+            sdf_cell(g, m, i, j, k)
+          }
+          left = right
+        }
+      }
+    }
+  }
+  ^
+}
+
+%SdfPiece { mesh %Mesh, keys %Vec<s64> }
+%SdfPieceJobs { g *%SdfGrid, act *u8, nbx s64, nby s64, plane s64, pieces *%SdfPiece, edges **s64 }
+
+@ sdf_piece_work (context s64, k s64, worker s64) b {
+  $ jobs *%SdfPieceJobs = *%SdfPieceJobs(context)
+  $ piece *%SdfPiece = &jobs.pieces[k]
+  $~ g %SdfGrid = jobs.g[0]
+  g.evid = jobs.edges[worker]
+  g.edge_base = jobs.plane * k
+  g.keys = &piece.keys
+  set(*u8(g.evid), 255, jobs.plane * 16)
+  sdf_slice(&g, &piece.mesh, jobs.act, jobs.nbx, jobs.nby, k)
+  ^ 1
+}
+
+; A piece lists vertices in their original first-use order. Remap shared edge
+; vertices to the first global ID and append its triangles in that same order.
+@ sdf_piece_join (m *%Mesh, piece *%SdfPiece, lower *s64, upper *s64, base s64, plane s64) v {
+  * i 0 piece.mesh.nv {
+    $ key s64 = piece.keys.p[i]
+    $~ id s64 = -1
+    $~ slot *s64 = *s64(0)
+    ? key >= 0 {
+      $ offset s64 = key - base
+      ? offset < plane {
+        slot = &lower[offset]
+      } : {
+        slot = &upper[offset - plane]
+      }
+      id = slot'
+    }
+    ? id < 0 {
+      $ q s64 = i * 3
+      id = mesh_addv(m, piece.mesh.v[q], piece.mesh.v[q + 1], piece.mesh.v[q + 2])
+      ? key >= 0 { slot' = id }
+    }
+    piece.keys.p[i] = id
+  }
+  * i 0 piece.mesh.nt {
+    $ q s64 = i * 3
+    mesh_addt(m, piece.keys.p[piece.mesh.t[q]], piece.keys.p[piece.mesh.t[q + 1]], piece.keys.p[piece.mesh.t[q + 2]])
+  }
+  ^
+}
+
+@ sdf_parallel_cells (g *%SdfGrid, m *%Mesh, act *u8, nbx s64, nby s64, limit s64) b {
+  $ workers s64 = parallel_worker_count(g.cz, limit)
+  $ plane s64 = (g.cx + 1) * (g.cy + 1) * 3
+  $ edges **s64 = **s64(new(workers * 8))
+  * i 0 workers {
+    edges[i] = *s64(new(plane * 16))
+  }
+  $ pieces *%SdfPiece = *%SdfPiece(new(g.cz * #SdfPiece))
+  * k 0 g.cz {
+    pieces[k] = %SdfPiece{ mesh: mesh_new(), keys: vnew<s64>() }
+  }
+  $~ jobs %SdfPieceJobs = %SdfPieceJobs{ g: g, act: act, nbx: nbx, nby: nby, plane: plane, pieces: pieces, edges: edges }
+  $ result s64 = parallel_blocks(g.cz, limit, s64(&jobs), @sdf_piece_work)
+  ; Only the two planes of the current slice can share an edge ID.
+  ; Keep the upper plane for the next join and clear the recycled one.
+  $~ lower *s64 = *s64(0)
+  $~ upper *s64 = *s64(0)
+  ? result == 0 {
+    lower = *s64(new(plane * 8))
+    upper = *s64(new(plane * 8))
+    set(*u8(lower), 255, plane * 8)
+  }
+  * k 0 g.cz {
+    ? result == 0 {
+      set(*u8(upper), 255, plane * 8)
+      sdf_piece_join(m, &pieces[k], lower, upper, plane * k, plane)
+      $ tmp *s64 = lower
+      lower = upper
+      upper = tmp
+    }
+    mesh_free(&pieces[k].mesh)
+    vfree(&pieces[k].keys)
+  }
+  * i 0 workers {
+    del(*u8(edges[i]))
+  }
+  ? result == 0 {
+    del(*u8(lower))
+    del(*u8(upper))
+  }
+  del(*u8(pieces))
+  del(*u8(edges))
+  ^ result == 0
+}
+
+; the surface of node root, meshed over the box from (minx, miny, minz) to (maxx, maxy, maxz)
+; with cells of size cell (mm). The box is cut into whole cells, so it may end a little short of maxx and so on.
+@ sdf_mesh (s *%Sdf, root s64, minx f32, miny f32, minz f32, maxx f32, maxy f32, maxz f32, cell f32) %Mesh {
+  ^ sdf_mesh_run(s, root, minx, miny, minz, maxx, maxy, maxz, cell, 1, @sdf_row_packed, 0)
+}
+
+@ sdf_mesh_run (s *%Sdf, root s64, minx f32, miny f32, minz f32, maxx f32, maxy f32, maxz f32, cell f32, cull s64, row @(*%Sdf, s64, *%SdfGrid, *u8, s64, s64, s64, f32, f32) v, limit s64) %Mesh {
+  $~ g %SdfGrid
+  g.cx = s64((maxx - minx) / cell)
+  g.cy = s64((maxy - miny) / cell)
+  g.cz = s64((maxz - minz) / cell)
+  g.minx = minx
+  g.miny = miny
+  g.minz = minz
+  g.cell = cell
+  $~ m = mesh_new()
+  ? (g.cx < 1) || (g.cy < 1) || (g.cz < 1) {
+    ^ m
+  }
+  $ nx s64 = g.cx + 1
+  $ ny s64 = g.cy + 1
+  $ nz s64 = g.cz + 1
+  $ max_points s64 = 9223372036854775807 / 24
+  ? (nx <= 0) || (ny <= 0) || (nz <= 0) || (nx > (max_points / ny)) || ((nx * ny) > (max_points / nz)) {
+    ^ m
+  }
+  $ np s64 = (nx * ny * nz)
+  g.vals = *f32(new(np * 4))
+  $ nn s64 = s.kind.n
+  $~ w %SdfWork = sdf_work_new(nn, *f64(new(nn * 48)))
+  * id 0 nn {
+    ? sdf_isleaf(s.kind.p[id]) {
+      sdf_leafbox(s, &w, id)
+    }
+  }
+  $ nbx s64 = sdf_nblk(g.cx)
+  $ nby s64 = sdf_nblk(g.cy)
+  $ nbz s64 = sdf_nblk(g.cz)
+  $ act *u8 = new(nbx * nby * nbz)
+  $ blocks s64 = (nbx * nby * nbz)
+  $ parallel b = parallel_worker_count(blocks, limit) > 1
+  ? !parallel || !sdf_parallel_fill(s, root, &g, &w, act, cull, row, limit) {
+    sdf_fill(s, root, &g, &w, act, cull, row)
+  }
+  ? !parallel || !sdf_parallel_cells(&g, &m, act, nbx, nby, limit) {
+    $ bytes s64 = np * 24
+    g.evid = *s64(new(bytes))
+    set(*u8(g.evid), 255, bytes)
+    * k 0 g.cz {
+      sdf_slice(&g, &m, act, nbx, nby, k)
+    }
+    del(*u8(g.evid))
+  }
+  del(*u8(g.vals))
+  del(*u8(w.lo))
+  sdf_work_free(&w)
+  del(act)
+  ^ m
+}
+
+; ---- the box of a node, and the usual way to mesh one ------------------------
+
+%SdfB { x0 f64, y0 f64, z0 f64, x1 f64, y1 f64, z1 f64 }
+
+@ sdf_b_empty () %SdfB {
+  ^ %SdfB{ x0: 1.0e30, y0: 1.0e30, z0: 1.0e30, x1: -1.0e30, y1: -1.0e30, z1: -1.0e30 }
+}
+
+@ sdf_b_none (b *%SdfB) b {
+  ^ (b.x1 < b.x0) || (b.y1 < b.y0) || (b.z1 < b.z0)
+}
+
+; box b turned: a pair of axes with cosine c and sine s, (p, q) -> (c p - s q, s p + c q); lo and hi
+; of both go to o
+@ sdf_b_turn (p0 f64, p1 f64, q0 f64, q1 f64, c f64, s f64, o *f64) v {
+  o[0] = fmin(c * p0, c * p1) - fmax(s * q0, s * q1)
+  o[1] = fmax(c * p0, c * p1) - fmin(s * q0, s * q1)
+  o[2] = fmin(s * p0, s * p1) + fmin(c * q0, c * q1)
+  o[3] = fmax(s * p0, s * p1) + fmax(c * q0, c * q1)
+}
+
+; a box that holds every point where the value of node id is at most g
+@ sdf_box_at (s *%Sdf, w *%SdfWork, id s64, g f64) %SdfB {
+  $ k s64 = s.kind.p[id]
+  $ o s64 = (id * 8)
+  $ p0 f64 = f64(s.pr.p[o])
+  $ p1 f64 = f64(s.pr.p[o + 1])
+  $ p2 f64 = f64(s.pr.p[o + 2])
+  ? sdf_isleaf(k) {
+    sdf_leafbox(s, w, id)
+    $ l *f64 = (w.lo + (id * 6))
+    $ e f64 = fmax(g, 0.0)
+    ? k == SDF_ELLIPSOID {
+      ; its value grows more slowly along the long axes
+      $ q f64 = (e / fmin(p0, fmin(p1, p2)))
+      ^ %SdfB{ x0: l[0] - (p0 * q), y0: l[1] - (p1 * q), z0: l[2] - (p2 * q), x1: l[3] + (p0 * q), y1: l[4] + (p1 * q), z1: l[5] + (p2 * q) }
+    }
+    ^ %SdfB{ x0: l[0] - e, y0: l[1] - e, z0: l[2] - e, x1: l[3] + e, y1: l[4] + e, z1: l[5] + e }
+  }
+  $~ cg f64 = g
+  ? k == SDF_SMOOTH {
+    cg = g + (fmax(p0, 0.0) / 4.0)
+  } : ? k == SDF_SCALE {
+    cg = g / p0
+  } : ? k == SDF_SQUASH {
+    cg = g / fmin(p0, fmin(p1, p2))
+  } : ? k == SDF_SHELL {
+    cg = g + (p0 / 2.0)
+  } : ? k == SDF_OFFSET {
+    cg = g + p0
+  } : ? k == SDF_NOISE {
+    cg = (g * (1.0 + ((fabs(p0) * 6.5) / p1))) + fabs(p0)
+  }
+  $~ a %SdfB = sdf_box_at(s, w, s.ca.p[id], cg)
+  ? (k == SDF_UNION) || (k == SDF_SMOOTH) || (k == SDF_INTER) {
+    $~ b %SdfB = sdf_box_at(s, w, s.cb.p[id], cg)
+    ? k == SDF_INTER {
+      ^ %SdfB{ x0: fmax(a.x0, b.x0), y0: fmax(a.y0, b.y0), z0: fmax(a.z0, b.z0), x1: fmin(a.x1, b.x1), y1: fmin(a.y1, b.y1), z1: fmin(a.z1, b.z1) }
+    }
+    ? sdf_b_none(&a) {
+      ^ b
+    }
+    ? sdf_b_none(&b) {
+      ^ a
+    }
+    ^ %SdfB{ x0: fmin(a.x0, b.x0), y0: fmin(a.y0, b.y0), z0: fmin(a.z0, b.z0), x1: fmax(a.x1, b.x1), y1: fmax(a.y1, b.y1), z1: fmax(a.z1, b.z1) }
+  }
+  ? sdf_b_none(&a) {
+    ^ sdf_b_empty()
+  }
+  $~ t [4]f64
+  ? k == SDF_MOVE {
+    ^ %SdfB{ x0: a.x0 + p0, y0: a.y0 + p1, z0: a.z0 + p2, x1: a.x1 + p0, y1: a.y1 + p1, z1: a.z1 + p2 }
+  }
+  ? k == SDF_ROTX {
+    sdf_b_turn(a.y0, a.y1, a.z0, a.z1, p0, p1, t)
+    ^ %SdfB{ x0: a.x0, y0: t[0], z0: t[2], x1: a.x1, y1: t[1], z1: t[3] }
+  }
+  ? k == SDF_ROTY {
+    sdf_b_turn(a.z0, a.z1, a.x0, a.x1, p0, p1, t)
+    ^ %SdfB{ x0: t[2], y0: a.y0, z0: t[0], x1: t[3], y1: a.y1, z1: t[1] }
+  }
+  ? k == SDF_ROTZ {
+    sdf_b_turn(a.x0, a.x1, a.y0, a.y1, p0, p1, t)
+    ^ %SdfB{ x0: t[0], y0: t[2], z0: a.z0, x1: t[1], y1: t[3], z1: a.z1 }
+  }
+  ? k == SDF_SCALE {
+    ^ %SdfB{ x0: a.x0 * p0, y0: a.y0 * p0, z0: a.z0 * p0, x1: a.x1 * p0, y1: a.y1 * p0, z1: a.z1 * p0 }
+  }
+  ? k == SDF_SQUASH {
+    ^ %SdfB{ x0: a.x0 * p0, y0: a.y0 * p1, z0: a.z0 * p2, x1: a.x1 * p0, y1: a.y1 * p1, z1: a.z1 * p2 }
+  }
+  ? k == SDF_MIRROR {
+    ? a.x1 < 0.0 {
+      ^ sdf_b_empty()
+    }
+    ^ %SdfB{ x0: 0.0 - a.x1, y0: a.y0, z0: a.z0, x1: a.x1, y1: a.y1, z1: a.z1 }
+  }
+  ; a difference keeps its first shape's box; shell, offset, hollow and noise are in cg already
+  ^ a
+}
+
+; Trim box b: cut it into 20 x 20 x 20 blocks and keep the box of those the shape can reach. The
+; value changes by at most 1 a mm, so a value above a block's half-diagonal means an empty block.
+@ sdf_box_trim (s *%Sdf, id s64, b %SdfB) %SdfB {
+  $ hx f64 = ((b.x1 - b.x0) / 20.0)
+  $ hy f64 = ((b.y1 - b.y0) / 20.0)
+  $ hz f64 = ((b.z1 - b.z0) / 20.0)
+  $ rad f64 = ((0.5 * \sqrt(((hx * hx) + (hy * hy)) + (hz * hz))) + SDF_MARGIN)
+  $~ r %SdfB = sdf_b_empty()
+  * k 0 20 {
+    * j 0 20 {
+      * i 0 20 {
+        $ x f64 = (b.x0 + (f64(i) * hx))
+        $ y f64 = (b.y0 + (f64(j) * hy))
+        $ z f64 = (b.z0 + (f64(k) * hz))
+        $ d f32 = sdf_eval(s, id, f32(x + (0.5 * hx)), f32(y + (0.5 * hy)), f32(z + (0.5 * hz)))
+        ? f64(d) <= rad {
+          r.x0 = fmin(r.x0, x)
+          r.y0 = fmin(r.y0, y)
+          r.z0 = fmin(r.z0, z)
+          r.x1 = fmax(r.x1, x + hx)
+          r.y1 = fmax(r.y1, y + hy)
+          r.z1 = fmax(r.z1, z + hz)
+        }
+      }
+    }
+  }
+  ^ r
+}
+
+; a safe box round node id: never too small, and at most a little big. All zeros for an empty shape.
+@ sdf_box_of (s *%Sdf, id s64) %Bbox {
+  ? (id < 0) || (id >= s.kind.n) {
+    \eprint("sdf_box_of: there is no node {}\n", id)
+    ex(1)
+  }
+  $~ w %SdfWork = sdf_work_new(id + 1, *f64(new((id + 1) * 48)))
+  $~ b %SdfB = sdf_box_at(s, &w, id, 0.0)
+  del(*u8(w.lo))
+  sdf_work_free(&w)
+  * t 0 2 {
+    ? !sdf_b_none(&b) {
+      b = sdf_box_trim(s, id, b)
+    }
+  }
+  ? sdf_b_none(&b) {
+    ^ %Bbox{ x0: 0.0, y0: 0.0, z0: 0.0, x1: 0.0, y1: 0.0, z1: 0.0 }
+  }
+  ^ %Bbox{ x0: b.x0, y0: b.y0, z0: b.z0, x1: b.x1, y1: b.y1, z1: b.z1 }
+}
+
+; the most grid points sdf_solid takes on
+$$ SDF_MAX_POINTS f64 = 60000000.0
+
+; The mesh of node id, with cells of size cell (mm): smaller cells, finer detail and more triangles.
+; Stops the program with a message when the cell is far too small for the shape.
+@ sdf_solid (s *%Sdf, id s64, cell f32) %Mesh {
+  $ c f64 = f64(cell)
+  ? !(c > 0.0) {
+    \eprint("sdf_solid: the cell size must be above 0 mm, not {}\n", c)
+    ex(1)
+  }
+  $ b %Bbox = sdf_box_of(s, id)
+  $ g f64 = (2.0 * c)
+  $ x f64 = ((b.x1 - b.x0) + (3.0 * g))
+  $ y f64 = ((b.y1 - b.y0) + (3.0 * g))
+  $ z f64 = ((b.z1 - b.z0) + (3.0 * g))
+  $ np f64 = (((x / c) * (y / c)) * (z / c))
+  ? !(np <= SDF_MAX_POINTS) {
+    $ want f64 = (ceil((pow(((x * y) * z) / SDF_MAX_POINTS, 1.0 / 3.0) * 1.1) * 100.0) / 100.0)
+    \eprint("sdf_solid: a cell of {} mm is too small for a shape {} x {} x {} mm. Use {} mm or more.\n", c, ceil(b.x1 - b.x0), ceil(b.y1 - b.y0), ceil(b.z1 - b.z0), want)
+    ex(1)
+  }
+  ^ sdf_mesh(s, id, f32(b.x0 - g), f32(b.y0 - g), f32(b.z0 - g), f32(b.x1 + g + c), f32(b.y1 + g + c), f32(b.z1 + g + c), cell)
+}

@@ -1,0 +1,98 @@
+# Kiln
+
+Kiln makes 3D models from small programs. You write a few lines of [VIBE](https://github.com/hanos1987/vibe) that say which shapes to use, where they go and how they're painted. Kiln builds the model, draws pictures of it from five sides, and saves a `.glb` file that you can open in Blender or a web viewer.
+
+You can write the programs yourself, or give [GUIDE.md](GUIDE.md) to an AI and ask it for a model.
+
+![The picture sheet Kiln drew for the mug example](docs/mug-sheet.png)
+
+## Install
+
+You need Linux on a 64-bit Intel or AMD processor (x86-64), and `git`. Put the two folders next to each other:
+
+```sh
+git clone https://github.com/hanos1987/vibe
+git clone https://github.com/hanos1987/kiln
+cd kiln
+./kiln build examples/mug.vibe
+```
+
+The first run also builds the VIBE compiler and the `kiln` command, so it takes a little longer.
+
+You'll get two files in the `out` folder:
+
+- `mug.glb` is the model.
+- `mug-sheet.png` is the sheet of pictures.
+
+If VIBE is somewhere else, set `KILN_VIBEC` to the full path of its `vibec` file.
+
+## The examples
+
+| File | What it shows |
+|---|---|
+| [mug.vibe](examples/mug.vibe) | a cup and handle melted into one shape, with a dripping two-color glaze |
+| [lantern.vibe](examples/lantern.vibe) | spun brass parts, bent wire, and a candle flame that gives light |
+| [dragon.vibe](examples/dragon.vibe) | a toy creature blended from simple round shapes |
+
+![The picture sheet for the lantern example](docs/lantern-sheet.png)
+
+![The picture sheet for the dragon example](docs/dragon-sheet.png)
+
+## Make your own
+
+Save this as `block.vibe`:
+
+```text
+<<"kiln.vibe"
+
+@ model (k *%Kiln) v {
+  $ red s64 = k.paint(0xC8412E, 0.4)
+  $ iron s64 = k.metal(0x8A8D90, 0.35)
+  k.part("block", mesh_rbox(60.0, 40.0, 30.0, 4.0, 3), red)
+  $~ knob %Mesh = mesh_sphere(8.0, 32, 16)
+  mesh_move(&knob, 0.0, 0.0, 29.0)
+  k.part("knob", knob, iron)
+}
+```
+
+Then run `./kiln build block.vibe`.
+
+- `k.paint` takes a color and a roughness, from 0 (shiny) to 1 (dull). `k.metal` does the same for metal.
+- `mesh_rbox` makes a box with rounded edges: 60 mm wide, 40 deep and 30 high, with a 4 mm rounding.
+- `mesh_move` lifts the knob 29 mm so it sits in the top of the block.
+- `k.part` gives a shape a name and a paint, and adds it to the model.
+
+Sizes are in millimeters, and up is +Z. [GUIDE.md](GUIDE.md) lists the shapes and paints on one page.
+
+## Using an AI
+
+Give it `GUIDE.md` and one file from `examples`, then say what you want: "Write a Kiln program for a wooden stool." Save its answer as a `.vibe` file and build it. If there's an error or the picture looks wrong, paste the error or show it the sheet and ask for a fix.
+
+Read a program before you run it, as you would any script from the internet. Kiln limits the time, memory and file size a build can use, but the program can still read and change your files.
+
+## Options
+
+| Option | What it does |
+|---|---|
+| `--out DIR` | puts the files in another folder |
+| `--large` | also draws one picture at 1024 x 1024 |
+| `--time S` | stops the build after S seconds (120 unless you change it) |
+| `--memory MB` | sets the most memory it can use (2048 unless you change it) |
+| `--cores N` | sets how many processor cores it uses (4 unless you change it) |
+
+## What doesn't work yet
+
+- It only runs on Linux on x86-64.
+- It only saves `.glb` files.
+- There are no picture textures. A color can change from place to place (`k.tint`), but it's stored on the model's points, so fine detail needs more triangles.
+- Models don't move. There are no bones or animation.
+
+## Tests
+
+```sh
+sh tests/run.sh
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

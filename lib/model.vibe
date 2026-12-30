@@ -1,0 +1,156 @@
+; model.vibe: a model is a list of named parts, each with a mesh and a paint.
+;
+;   k.paint(0xRRGGBB, rough) s64         an ordinary paint; rough 0 (shiny) to 1 (dull). Returns its number
+;   k.metal(0xRRGGBB, rough) s64         a metal
+;   k.glow(0xRRGGBB, strength) s64       a paint that gives light; strength 1 to 20
+;   k.part("name", mesh, paint) s64      add a mesh. The model owns it from then on. Returns the part's number
+;   k.solid("name", node, paint, cell, tris) s64
+;                                        mesh a node of k.s with cells of `cell` mm, bring it down to about
+;                                        `tris` triangles (0 keeps them all), and add it
+;   k.crease(part, deg)                  edges that turn more than deg stay sharp (35 unless you say)
+;   k.tint(part, @f)                     color by place: f(x, y, z) in mm returns 0xRRGGBB
+;   rgb_mix(a, b, t)                     a color t of the way from a to b
+;   noise3(x, y, z, seed)                smooth noise from -1 to 1, one bump per unit
+
+<<"heap.vibe"
+<<"math.vibe"
+<<"mesh.vibe"
+<<"sdf.vibe"
+<<"simplify.vibe"
+
+%Paint { r f32, g f32, b f32, rough f32, metal f32, glow f32 }
+%Part { name %Str, m %Mesh, paint s64, crease f64, tint @(f64, f64, f64) s64, has_tint b }
+%Kiln { paints %Vec<%Paint>, parts %Vec<%Part>, s %Sdf }
+
+@ kiln_new () %Kiln {
+  ^ %Kiln{ paints: vnew(), parts: vnew(), s: sdf_new() }
+}
+
+; say what is wrong with the program, and stop
+@ kiln_stop (msg %Str) v {
+  \eprint("kiln: {}\n", msg)
+  ex(3)
+}
+
+@ kiln_clamp (x f64, lo f64, hi f64) f64 {
+  ? !(x >= lo) {
+    ^ lo
+  }
+  ^ fmin(x, hi)
+}
+
+; one 0 to 255 step of an ordinary picture color, as linear light from 0 to 1
+@ kiln_lin (c s64) f64 {
+  $ x f64 = f64(c & 255) / 255.0
+  ? x <= 0.04045 {
+    ^ (x / 12.92)
+  }
+  ^ pow((x + 0.055) / 1.055, 2.4)
+}
+
+@ kiln_paint_add (k *%Kiln, rgb s64, rough f64, metal f64, glow f64) s64 {
+  ? (rgb < 0) || (rgb > 0xFFFFFF) {
+    kiln_stop("a color must be 0xRRGGBB, from 0x000000 to 0xFFFFFF")
+  }
+  $ p %Paint = %Paint{ r: f32(kiln_lin(rgb >> 16)), g: f32(kiln_lin(rgb >> 8)), b: f32(kiln_lin(rgb)), rough: f32(kiln_clamp(rough, 0.04, 1.0)), metal: f32(metal), glow: f32(glow) }
+  vpush(&k.paints, p)
+  ^ (k.paints.n - 1)
+}
+
+@ paint (k *%Kiln, rgb s64, rough f64) s64 {
+  ^ kiln_paint_add(k, rgb, rough, 0.0, 0.0)
+}
+
+@ metal (k *%Kiln, rgb s64, rough f64) s64 {
+  ^ kiln_paint_add(k, rgb, rough, 1.0, 0.0)
+}
+
+@ glow (k *%Kiln, rgb s64, strength f64) s64 {
+  ^ kiln_paint_add(k, rgb, 0.9, 0.0, kiln_clamp(strength, 0.0, 50.0))
+}
+
+@ kiln_no_tint (x f64, y f64, z f64) s64 {
+  ^ 0xFFFFFF
+}
+
+@ part (k *%Kiln, name %Str, m %Mesh, pt s64) s64 {
+  ? (pt < 0) || (pt >= k.paints.n) {
+    kiln_stop(\fmt("part \"{}\" uses paint number {}, which does not exist", name, pt))
+  }
+  ? m.nt == 0 {
+    kiln_stop(\fmt("part \"{}\" has no triangles", name))
+  }
+  * i 0 (m.nv * 3) {
+    $ x f64 = f64(m.v[i])
+    ? !((x > -1.0e7) && (x < 1.0e7)) {
+      kiln_stop(\fmt("part \"{}\" has a point that is not a sensible number (bigger than 10 km, or a bad sum)", name))
+    }
+  }
+  $ p %Part = %Part{ name: name, m: m, paint: pt, crease: 35.0, tint: @kiln_no_tint, has_tint: 0 }
+  vpush(&k.parts, p)
+  ^ (k.parts.n - 1)
+}
+
+@ solid (k *%Kiln, name %Str, node s64, pt s64, cell f64, tris s64) s64 {
+  ? (node < 0) || (node >= k.s.kind.n) {
+    kiln_stop(\fmt("solid \"{}\" uses shape number {}, which does not exist", name, node))
+  }
+  ? !(cell > 0.0) {
+    kiln_stop(\fmt("solid \"{}\" needs a cell size above 0 mm", name))
+  }
+  $~ m %Mesh = sdf_solid(&k.s, node, f32(cell))
+  ? (tris > 0) && (m.nt > tris) {
+    mesh_simplify(&m, tris)
+  }
+  ^ part(k, name, m, pt)
+}
+
+@ kiln_part_at (k *%Kiln, i s64) *%Part {
+  ? (i < 0) || (i >= k.parts.n) {
+    kiln_stop(\fmt("part number {} does not exist", i))
+  }
+  ^ &k.parts.p[i]
+}
+
+@ crease (k *%Kiln, i s64, deg f64) v {
+  $ p *%Part = kiln_part_at(k, i)
+  p.crease = kiln_clamp(deg, 0.0, 180.0)
+}
+
+@ tint (k *%Kiln, i s64, f @(f64, f64, f64) s64) v {
+  $ p *%Part = kiln_part_at(k, i)
+  p.tint = f
+  p.has_tint = 1
+}
+
+@ rgb_mix (a s64, c s64, t f64) s64 {
+  $ u f64 = kiln_clamp(t, 0.0, 1.0)
+  $~ out = 0
+  * i 0 3 {
+    $ sh s64 = (i * 8)
+    $ x f64 = f64((a >> sh) & 255)
+    $ y f64 = f64((c >> sh) & 255)
+    out = out | (s64((x + ((y - x) * u)) + 0.5) << sh)
+  }
+  ^ out
+}
+
+@ noise3 (x f64, y f64, z f64, seed s64) f64 {
+  ^ sdf_vnoise(x, y, z, seed)
+}
+
+; the linear color of part p at a point, into c[0..2]
+@ kiln_color (k *%Kiln, p *%Part, x f64, y f64, z f64, c *f32) v {
+  ? p.has_tint {
+    $ f @(f64, f64, f64) s64 = p.tint
+    $ rgb s64 = f(x, y, z)
+    c[0] = f32(kiln_lin(rgb >> 16))
+    c[1] = f32(kiln_lin(rgb >> 8))
+    c[2] = f32(kiln_lin(rgb))
+    ^
+  }
+  $ q *%Paint = &k.paints.p[p.paint]
+  c[0] = q.r
+  c[1] = q.g
+  c[2] = q.b
+}

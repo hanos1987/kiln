@@ -1,0 +1,73 @@
+; test_export.vibe: writes a small model as .glb and reads the file back to check its shape.
+; Usage: test_export DIR. Exits 1 when a check fails.
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"fs.vibe"
+<<"shapes.vibe"
+<<"export.vibe"
+
+$~ te_bad s64 = 0
+
+@ te (name %Str, ok b) v {
+  ? ok {
+    \print("ok    {}\n", name)
+  } : {
+    \print("FAIL  {}\n", name)
+    te_bad += 1
+  }
+}
+
+@ te_u32 (s %Str, at s64) s64 {
+  ^ s64((*u32(s.p + at))')
+}
+
+@ te_f32 (s %Str, at s64) f64 {
+  ^ f64((*f32(s.p + at))')
+}
+
+@ te_red (x f64, y f64, z f64) s64 {
+  ^ 0xFF0000
+}
+
+@ te_near (a f64, c f64) b {
+  ^ (fabs(a - c) < 0.0001)
+}
+
+@! () s64 {
+  $~ k %Kiln = kiln_new()
+  $ wood s64 = k.paint(0x8A5A33, 0.6)
+  $ lamp s64 = k.glow(0xFFCC66, 4.0)
+  k.part("a \"quoted\" box", mesh_box(200.0, 100.0, 50.0), wood)
+  $~ m %Mesh = mesh_ball(10.0, 10.0, 10.0, 24)
+  mesh_move(&m, 0.0, 0.0, 50.0)
+  $ ball s64 = k.part("ball", m, lamp)
+  k.tint(ball, @te_red)
+  $ path %Str = \fmt("{}/export.glb", arg(1))
+  te("file written", glb_write(&k, path) == 0)
+  $ s %Str = fall(path.p)
+  te("starts with glTF, version 2", sstarts(s, "glTF") && (te_u32(s, 4) == 2))
+  te("total length is right", te_u32(s, 8) == s.n)
+  $ jn s64 = te_u32(s, 12)
+  te("JSON chunk", (te_u32(s, 16) == 0x4E4F534A) && ((jn % 4) == 0))
+  $ bin s64 = (20 + jn)
+  te("data chunk", (te_u32(s, bin + 4) == 0x004E4942) && ((te_u32(s, bin) + (bin + 8)) == s.n))
+  $ js %Str = ssub(s, 20, 20 + jn)
+  te("quotes in names are safe", sfind(js, "a \\\"quoted\\\" box") > 0)
+  te("one object per part", sfind(js, "\"nodes\":[0,1]") > 0)
+  te("glow strength kept", sfind(js, "\"emissiveStrength\":4.000") > 0)
+  te("tint kept", sfind(js, "\"COLOR_0\"") > 0)
+  ; the box: 200 x 100 x 50 mm, up is +Y in the file, and lengths are in meters
+  $~ lo [3]f64 = [9.0, 9.0, 9.0]
+  $~ hi [3]f64 = [-9.0, -9.0, -9.0]
+  * i 0 24 {
+    * c 0 3 {
+      $ x f64 = te_f32(s, (bin + 8) + (((i * 3) + c) * 4))
+      lo[c] = fmin(lo[c], x)
+      hi[c] = fmax(hi[c], x)
+    }
+  }
+  te("24 points for a box with sharp edges", sfind(js, "\"count\":24") > 0)
+  te("meters, +Y up", te_near(hi[0] - lo[0], 0.2) && te_near(hi[1] - lo[1], 0.05) && te_near(hi[2] - lo[2], 0.1) && te_near(lo[1], 0.0))
+  ^ min(te_bad, 1)
+}

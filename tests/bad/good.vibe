@@ -1,0 +1,10 @@
+<<"kiln.vibe"
+
+@ model (k *%Kiln) v {
+  $ red s64 = k.paint(0xC8412E, 0.4)
+  $ iron s64 = k.metal(0x8A8D90, 0.35)
+  k.part("block", mesh_rbox(60.0, 40.0, 30.0, 4.0, 3), red)
+  $~ knob %Mesh = mesh_sphere(8.0, 32, 16)
+  mesh_move(&knob, 0.0, 0.0, 29.0)
+  k.part("knob", knob, iron)
+}

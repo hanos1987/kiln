@@ -1,0 +1,234 @@
+; test_pictures.vibe: checks the PNG writer, the canvas and the picture renderer. Exits 1 on failure.
+
+<<"../lib/render.vibe"
+<<"../lib/png.vibe"
+<<"../lib/canvas.vibe"
+<<"inflate.vibe"
+
+$~ tp_bad s64 = 0
+
+@ tp_check (ok b, what %Str) v {
+  ? !ok {
+    tp_bad += 1
+    \print("FAIL {}\n", what)
+  }
+  ^
+}
+
+@ tp_be (p *u8) s64 {
+  ^ (s64(p[0]) << 24) | (s64(p[1]) << 16) | (s64(p[2]) << 8) | s64(p[3])
+}
+
+; packs a picture, unpacks it with the standard library and undoes the row filters
+@ tp_round (w s64, h s64, rgb *u8, what %Str) s64 {
+  $~ out = bnew()
+  ~ bfree(&out)
+  tp_check(png_encode(w, h, rgb, &out) == 0, what)
+  $ n s64 = tp_be(out.p + 33)
+  tp_check((tp_be(out.p + 16) == w) && (tp_be(out.p + 20) == h) && (out.n == (n + 57)), what)
+  tp_check(tp_be(out.p + 41 + n) == s64(png_crc32(out.p + 37, n + 4)), what)
+  ?? zlib_inflate(%Str{ p: out.p + 41, n: n }) {
+    |Ok(raw) {
+      $ rowb s64 = w * 3
+      tp_check(raw.n == (h * (rowb + 1)), what)
+      $ got *u8 = new(w * h * 3)
+      * y 0 h {
+        $ src *u8 = raw.p + (y * (rowb + 1))
+        * x 0 rowb {
+          $~ a s64 = 0
+          $~ u s64 = 0
+          $~ c s64 = 0
+          ? x >= 3 {
+            a = s64(got[((y * rowb) + x) - 3])
+          }
+          ? y > 0 {
+            u = s64(got[((y - 1) * rowb) + x])
+          }
+          ? (x >= 3) && (y > 0) {
+            c = s64(got[(((y - 1) * rowb) + x) - 3])
+          }
+          $~ g s64 = 0
+          ? src[0] == 1 {
+            g = a
+          } : ? src[0] == 2 {
+            g = u
+          } : ? src[0] == 3 {
+            g = (a + u) / 2
+          } : ? src[0] == 4 {
+            $ q s64 = (a + u) - c
+            g = c
+            ? abs(q - u) <= abs(q - c) {
+              g = u
+            }
+            ? (abs(q - a) <= abs(q - u)) && (abs(q - a) <= abs(q - c)) {
+              g = a
+            }
+          }
+          got[(y * rowb) + x] = u8((s64(src[1 + x]) + g) & 255)
+        }
+      }
+      tp_check(beq(got, rgb, w * h * 3), what)
+      del(got)
+      del(raw.p)
+    }
+    |Err(e) {
+      \print("{}: {}\n", what, e)
+      tp_bad += 1
+    }
+  }
+  ^ out.n
+}
+
+@ tp_png () v {
+  tp_check(png_crc32("123456789".p, 9) == 0xCBF43926, "crc-32")
+  tp_check(png_adler32("Wikipedia".p, 9) == 0x11E60398, "adler-32")
+  $ w s64 = 211
+  $ h s64 = 97
+  $ p *u8 = new(w * h * 3)
+  ~ del(p)
+  $~ seed u32 = 7
+  * i 0 (w * h * 3) {
+    seed = rd_hash(seed + 1)
+    p[i] = u8(seed & 255)
+  }
+  tp_round(w, h, p, "png of noise")
+  tp_round(1, 1, p, "png of one pixel")
+  * i 0 (w * h * 3) {
+    p[i] = u8(((i / 3) % w) + (i / (w * 3)))
+  }
+  tp_check(tp_round(w, h, p, "png of a slope") < 8000, "a slope packs small")
+  set(p, 200, w * h * 3)
+  tp_check(tp_round(w, h, p, "png of one color") < 1000, "one color packs small")
+  tp_check(png_encode(0, 4, p, *%Buf(0)) == -1, "png of no width")
+  ^
+}
+
+@ tp_canvas () v {
+  $~ cv = canvas_new(60, 20)
+  ~ canvas_free(&cv)
+  canvas_fill(&cv, 0x102030)
+  tp_check((cv.p[0] == 16) && (cv.p[1] == 32) && (cv.p[2] == 48), "canvas fill")
+  canvas_rect(&cv, -5, -5, 7, 7, 0xFFFFFF)
+  tp_check((cv.p[3] == 255) && (cv.p[6] == 16), "canvas rectangle stops at its edge")
+  canvas_text(&cv, 10, 8, "I", 0xFFFFFF, 1)
+  tp_check((cv.p[((8 * 60) + 11) * 3] == 255) && (cv.p[((8 * 60) + 10) * 3] == 16), "canvas letter")
+  canvas_text(&cv, 50, 15, "OFF THE EDGE", 0xFFFFFF, 3)
+  canvas_blit(&cv, 58, 18, cv.p, 10, 10)
+  tp_check(cv.p[((18 * 60) + 58) * 3] == 255, "canvas copy")
+  tp_check(canvas_text_w("AB", 2) == 22, "canvas text width")
+  ^
+}
+
+; a lumpy tent of n * n * 2 triangles
+@ tp_scene (n s64) %RScene {
+  $~ sc %RScene
+  sc.pos = *f32(new(n * n * 72))
+  sc.nrm = *f32(new(n * n * 72))
+  sc.col = *f32(new(n * n * 72))
+  sc.mat = *s32(new(n * n * 8))
+  sc.mats = *%RMat(new(#%RMat))
+  sc.mats[0] = %RMat{ rough: 0.5, metal: 0.0, glow: 0.0 }
+  $ dx [6]s64 = [0, 1, 1, 0, 1, 0]
+  $ dy [6]s64 = [0, 0, 1, 0, 1, 1]
+  * y 0 n {
+    * x 0 n {
+      * k 0 6 {
+        $ i s64 = ((((y * n) + x) * 6) + k) * 3
+        $ u f64 = f64(x + dx[k]) / f64(n)
+        $ w f64 = f64(y + dy[k]) / f64(n)
+        sc.pos[i] = f32(u * 40.0)
+        sc.pos[i + 1] = f32(w * 40.0)
+        sc.pos[i + 2] = f32(20.0 * sin(u * M_PI) * sin(w * M_PI))
+        $ gx f64 = 0.0 - (0.5 * M_PI * cos(u * M_PI) * sin(w * M_PI))
+        $ gy f64 = 0.0 - (0.5 * M_PI * sin(u * M_PI) * cos(w * M_PI))
+        $ l f64 = sqrt((gx * gx) + (gy * gy) + 1.0)
+        sc.nrm[i] = f32(gx / l)
+        sc.nrm[i + 1] = f32(gy / l)
+        sc.nrm[i + 2] = f32(1.0 / l)
+        sc.col[i] = 0.6
+        sc.col[i + 1] = 0.2
+        sc.col[i + 2] = 0.1
+      }
+      sc.mat[((y * n) + x) * 2] = 0
+      sc.mat[(((y * n) + x) * 2) + 1] = 0
+    }
+  }
+  sc.nt = n * n * 2
+  ^ sc
+}
+
+@ tp_free (sc *%RScene) v {
+  del(*u8(sc.pos))
+  del(*u8(sc.nrm))
+  del(*u8(sc.col))
+  del(*u8(sc.mat))
+  del(*u8(sc.mats))
+  ^
+}
+
+@ tp_render () v {
+  $~ sc = tp_scene(24)
+  ~ tp_free(&sc)
+  $~ tr = rtree_new(&sc)
+  ~ rtree_free(&tr)
+  $ w s64 = 96
+  $ h s64 = 72
+  $ n s64 = w * h * 3
+  $ a *u8 = new(n)
+  $ c *u8 = new(n)
+  ~ del(a)
+  ~ del(c)
+  $~ vw = %RView{ yaw: 30.0, pitch: 25.0, persp: 1, w: w, h: h, samples: 8, workers: 1, floor: 1, margin: 0.08 }
+  tp_check(render(&sc, &tr, vw, a) == 0, "render")
+  $~ lo s64 = 255
+  $~ hi s64 = 0
+  $~ red s64 = 0
+  * i 0 (w * h) {
+    lo = min(lo, s64(a[(i * 3) + 1]))
+    hi = max(hi, s64(a[(i * 3) + 1]))
+    ? s64(a[i * 3]) > (s64(a[(i * 3) + 2]) + 50) {
+      red += 1
+    }
+  }
+  tp_check((hi - lo) > 60, "the picture has light and dark")
+  tp_check((red > ((w * h) / 10)) && (red < ((w * h * 9) / 10)), "the model fills a fair part of the picture")
+  vw.workers = 4
+  tp_check(render(&sc, &tr, vw, c) == 0, "render with four workers")
+  tp_check(beq(a, c, n), "the same bytes every time")
+  vw.floor = 0
+  tp_check(render(&sc, &tr, vw, c) == 0, "render with no floor")
+  tp_check(!beq(a, c, n), "the floor shows")
+  vw.persp = 0
+  * k 0 4 {
+    vw.yaw = f64(k * 90)
+    vw.pitch = f64((k - 1) * 45)
+    tp_check(render(&sc, &tr, vw, c) == 0, "straight-on views")
+  }
+  vw.w = 0
+  tp_check(render(&sc, &tr, vw, c) == -1, "a picture with no width is refused")
+  $~ none %RScene
+  $~ bare = rtree_new(&none)
+  vw.w = w
+  tp_check(render(&none, &bare, vw, c) == -1, "an empty scene is refused")
+
+  ; many triangles in one spot must still end
+  * i 0 (sc.nt * 9) {
+    sc.pos[i] = 1.0
+  }
+  $~ same = rtree_new(&sc)
+  tp_check(same.nt == sc.nt, "a pile of equal triangles")
+  rtree_free(&same)
+  ^
+}
+
+@! () s64 {
+  tp_png()
+  tp_canvas()
+  tp_render()
+  ? tp_bad > 0 {
+    \print("pictures: {} checks failed\n", tp_bad)
+    ^ 1
+  }
+  ps("pictures: ok\n")
+  ^ 0
+}

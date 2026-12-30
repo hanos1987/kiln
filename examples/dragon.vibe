@@ -1,0 +1,129 @@
+; A baby dragon sitting on the floor, about 120 mm high, like a soft vinyl toy.
+<<"kiln.vibe"
+
+; an egg shape with its middle at x, y, z
+@ egg (s *%Sdf, x f32, y f32, z f32, rx f32, ry f32, rz f32) s64 {
+  ^ s.sdf_move(s.sdf_ellipsoid(rx, ry, rz), x, y, z - rz)
+}
+
+; 0 below a, 1 above b, and a soft ramp between
+@ ramp (a f64, b f64, x f64) f64 {
+  $ t f64 = fmin(fmax((x - a) / (b - a), 0.0), 1.0)
+  ^ ((t * t) * (3.0 - (2.0 * t)))
+}
+
+; a round spot at sx, sy, sz, on the left and the right: 1 inside r, fading to 0 over soft mm
+@ spot (x f64, y f64, z f64, sx f64, sy f64, sz f64, r f64, soft f64) f64 {
+  $ d f64 = sqrt((pow(fabs(x) - sx, 2.0) + pow(y - sy, 2.0)) + pow(z - sz, 2.0))
+  ^ (1.0 - ramp(r, r + soft, d))
+}
+
+; skin: teal, darker along the back with round spots, warm cheeks, cream belly and chin
+@ skin (x f64, y f64, z f64) s64 {
+  $~ c s64 = rgb_mix(0x63C2AC, 0x37A093, ramp(-12.0, 34.0, y))
+  $ d [32]f64 = [13.0, 14.0, 107.0, 4.5,  21.0, 17.0, 95.0, 5.5,  11.0, 25.0, 91.0, 3.0,  13.0, 27.0, 37.0, 4.0,  23.0, 21.0, 32.0, 5.5,  29.0, 9.0, 41.0, 3.5,  36.0, 40.0, 18.0, 4.5,  53.0, 28.0, 14.0, 3.5]
+  * n 0 8 {
+    $ i s64 = n * 4
+    c = rgb_mix(c, 0x1F7F79, 0.8 * spot(x, y, z, d[i], d[i + 1], d[i + 2], d[i + 3], 1.8))
+  }
+  c = rgb_mix(c, 0xF39A86, 0.6 * spot(x, y, z, 26.0, -25.0, 78.0, 2.0, 7.0))
+  $ oval f64 = sqrt(pow(x / 17.5, 2.0) + pow((z - 33.0) / 27.0, 2.0))
+  $ belly f64 = (1.0 - ramp(0.8, 1.05, oval)) * ramp(4.0, 12.0, 0.0 - y)
+  $ chin f64 = (1.0 - ramp(-1.5, 1.0, z - fmin(75.5 + ((x * x) * 0.03), 77.0))) * (ramp(16.0, 26.0, 0.0 - y) * ramp(58.0, 62.0, z))
+  ^ rgb_mix(c, 0xFBE9C6, fmax(belly, chin))
+}
+
+; body, head, arms, legs and tail, melted into one skin
+@ body (s *%Sdf) s64 {
+  $~ b s64 = s.sdf_smooth(egg(s, 0.0, 3.0, 29.0, 30.0, 27.0, 29.0), egg(s, 0.0, 1.0, 50.0, 21.0, 18.0, 22.0), 14.0)
+  $~ h s64 = s.sdf_smooth(egg(s, 0.0, -3.0, 87.0, 33.0, 29.0, 27.0), egg(s, 0.0, -29.0, 79.0, 15.0, 14.0, 10.5), 6.0)
+  h = s.sdf_smooth(h, egg(s, 21.0, -14.0, 77.0, 12.5, 12.0, 11.0), 6.0)
+  b = s.sdf_smooth(b, h, 5.0)
+  ; arm and hand, thigh, foot: only the +X side, the mirror makes the other
+  $ arm s64 = s.sdf_rcone(18.0, -5.0, 54.0, 27.0, -20.0, 41.0, 7.5, 5.5)
+  b = s.sdf_smooth(b, s.sdf_smooth(arm, egg(s, 26.0, -24.0, 39.0, 6.8, 6.8, 6.5), 3.0), 4.0)
+  b = s.sdf_smooth(b, egg(s, 23.0, -5.0, 15.0, 14.0, 19.0, 15.0), 6.0)
+  b = s.sdf_mirror_x(s.sdf_smooth(b, egg(s, 25.0, -27.0, 10.0, 11.0, 13.0, 10.0), 5.0))
+  ; the tail: short steps round an oval on the floor, getting thinner, with the tip lifted
+  $~ q [4]f32 = [0.0, 19.0, 15.0, 14.5]
+  $~ tail s64 = egg(s, 0.0, 19.0, 15.0, 14.0, 14.0, 14.0)
+  * i 1 29 {
+    $ u f64 = f64(i) / 28.0
+    $ a f64 = (155.0 - (u * 195.0)) * (M_PI / 180.0)
+    $ r f64 = 3.0 + (11.5 * pow(1.0 - u, 1.2))
+    $ n [4]f32 = [f32(27.0 + (30.0 * cos(a))), f32(9.0 + (28.0 * sin(a))), f32(r + (12.0 * ramp(0.65, 1.1, u))), f32(r)]
+    tail = s.sdf_union(tail, s.sdf_rcone(q[0], q[1], q[2], n[0], n[1], n[2], q[3], n[3]))
+    q = n
+  }
+  ^ s.sdf_smooth(b, tail, 5.0)
+}
+
+; both wings: three soft points (cones pressed flat) fanned out from the shoulder
+@ wings (s *%Sdf) s64 {
+  $~ w s64 = s.sdf_rcone(0.0, 0.0, 0.0, 9.0, 0.0, 6.0, 4.0, 3.0)
+  * i 0 3 {
+    $ long f32 = 42.0 - (f32(i) * 6.0)
+    $ point s64 = s.sdf_inter(s.sdf_ellipsoid(16.0, 2.8, long * 0.52), s.sdf_rcone(0.0, 0.0, 10.0, 0.0, 0.0, long - 3.0, 8.0, 2.2))
+    w = s.sdf_smooth(w, s.sdf_rotate_y(point, 30.0 + (f64(i) * 32.0)), 6.0)
+  }
+  ^ s.sdf_mirror_x(s.sdf_move(s.sdf_rotate_z(w, 24.0), 13.0, 17.0, 52.0))
+}
+
+@ model (k *%Kiln) v {
+  $ teal s64 = k.paint(0x4FB3A2, 0.38)
+  $ coral s64 = k.paint(0xF08A5D, 0.4)
+  $ cream s64 = k.paint(0xFFF0D2, 0.35)
+  $ dark s64 = k.paint(0x1B1420, 0.06)
+  $ line s64 = k.paint(0x1D4F50, 0.5)
+  $ white s64 = k.paint(0xFFFFFF, 0.2)
+  $ skinned s64 = k.solid("body", body(&k.s), teal, 1.0, 22000)
+  k.tint(skinned, @skin)
+  k.crease(skinned, 80.0)
+  k.crease(k.solid("wings", wings(&k.s), coral, 0.8, 4000), 80.0)
+
+  ; the leaf, a drop shape pressed flat: the tip of the tail sinks into its back
+  $ lz [24]f32 = [0.0, 0.0,  3.4, 0.9,  5.8, 2.9,  7.4, 5.7,  8.0, 9.0,  7.6, 12.2,  6.5, 15.4,  4.9, 18.6,  3.2, 21.6,  1.8, 24.0,  0.8, 25.6,  0.0, 26.2]
+  $~ leaf %Mesh = mesh_lathe(&lz[0], 12, 48)
+  mesh_scale(&leaf, 1.0, 0.36, 1.0)
+  mesh_rotate_z(&leaf, 20.0)
+  mesh_move(&leaf, 51.5, -13.1, 5.5)
+  k.crease(k.part("leaf", leaf, coral), 80.0)
+
+  ; soft spines from the crown to the tail: y, z, how far each leans back, size
+  $ sp [24]f32 = [7.0, 111.0, 20.0, 1.05,  19.0, 103.0, 48.0, 1.1,  25.5, 89.0, 82.0, 1.0,  18.5, 58.0, 75.0, 0.9,  25.5, 45.0, 68.0, 1.0,  30.0, 31.0, 75.0, 0.9]
+  $ rz [16]f32 = [0.0, -3.0,  5.0, -3.0,  5.0, 0.0,  4.0, 3.5,  2.7, 6.5,  1.6, 8.4,  0.7, 9.2,  0.0, 9.4]
+  * n 0 6 {
+    $ i s64 = n * 4
+    $~ m %Mesh = mesh_lathe(&rz[0], 8, 24)
+    mesh_scale(&m, sp[i + 3] * 0.62, sp[i + 3], sp[i + 3])
+    mesh_rotate_x(&m, 0.0 - f64(sp[i + 2]))
+    mesh_move(&m, 0.0, sp[i], sp[i + 1])
+    k.crease(k.part("spine", m, coral), 60.0)
+  }
+  ; a smile lying on the snout
+  $ mp [15]f32 = [-9.0, -40.1, 77.9,  -4.5, -41.8, 76.1,  0.0, -42.2, 75.5,  4.5, -41.8, 76.1,  9.0, -40.1, 77.9]
+  $ mr [5]f32 = [0.6, 0.7, 0.7, 0.7, 0.6]
+  k.part("smile", mesh_tube(&mp[0], 5, &mr[0], 12, 6), line)
+  * side 0 2 {
+    $ x f32 = f32((side * 2) - 1)
+    $~ nostril %Mesh = mesh_ball(1.3, 0.9, 1.0, 16)
+    mesh_move(&nostril, x * 4.5, -40.6, 83.0)
+    k.part("nostril", nostril, line)
+    ; a big glossy eye, turned to follow the head, with a highlight up and to one side
+    $~ eye %Mesh = mesh_ball(8.4, 5.5, 10.2, 40)
+    mesh_rotate_z(&eye, f64(x) * 33.0)
+    mesh_move(&eye, x * 18.2, -26.9, 83.0)
+    k.part("eye", eye, dark)
+    $~ shine %Mesh = mesh_ball(2.5, 1.5, 2.8, 20)
+    mesh_move(&shine, (x * 18.2) + 2.2, -31.3, 94.8)
+    k.part("eye shine", shine, white)
+    $ hp [9]f32 = [x * 15.0, -2.0, 106.0,  x * 19.0, 1.0, 116.0,  x * 20.0, 7.0, 124.0]
+    $ hr [3]f32 = [5.6, 4.0, 1.2]
+    k.crease(k.part("horn", mesh_tube(&hp[0], 3, &hr[0], 24, 6), cream), 60.0)
+    * c -1 2 {
+      $~ claw %Mesh = mesh_ball(2.6, 4.2, 2.6, 16)
+      mesh_move(&claw, (x * 25.0) + (f32(c) * 6.2), -37.5 + (f32(c * c) * 2.6), 4.0)
+      k.part("claw", claw, cream)
+    }
+  }
+}

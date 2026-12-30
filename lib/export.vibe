@@ -1,0 +1,306 @@
+; export.vibe: writes a model as a .glb file (glTF 2.0), which Blender, web viewers and game tools open.
+;
+;   glb_write(&k, path) s64     0 when written, a negative number when the file could not be written
+;
+; Kiln works in millimeters with +Z up. glTF wants meters with +Y up, so (x, y, z) becomes (x, z, -y) / 1000.
+; Each part is one named object with its own material. A tinted part carries its colors on its points.
+
+<<"heap.vibe"
+<<"fs.vibe"
+<<"math.vibe"
+<<"model.vibe"
+
+@ glb_u32 (o *%Buf, x s64) v {
+  $~ w u32 = u32(x)
+  o.bpb(*u8(&w), 4)
+}
+
+@ glb_f32 (o *%Buf, x f32) v {
+  $~ w f32 = x
+  o.bpb(*u8(&w), 4)
+}
+
+@ glb_u16 (o *%Buf, x f64) v {
+  $~ w u16 = u16(s64((kiln_clamp(x, 0.0, 1.0) * 65535.0) + 0.5))
+  o.bpb(*u8(&w), 2)
+}
+
+; text inside a JSON string: quotes, backslashes and control bytes made safe
+@ glb_name (j *%Buf, s %Str) v {
+  * i 0 s.n {
+    $ c u8 = s.p[i]
+    ? (c == `") || (c == `\\) {
+      j.bpc(`\\)
+    }
+    ? c < 32 {
+      j.bpc(` )
+    } : {
+      j.bpc(c)
+    }
+  }
+}
+
+@ glb_comma (j *%Buf, first b) v {
+  ? !first {
+    j.bpc(`,)
+  }
+}
+
+; one buffer view and one accessor; returns the accessor's number
+@ glb_view (vw *%Buf, ac *%Buf, na *s64, at s64, bytes s64, count s64, kind s64, lo *f32, hi *f32) s64 {
+  $ id s64 = na'
+  glb_comma(vw, id == 0)
+  glb_comma(ac, id == 0)
+  $~ target = 34962
+  ? kind == 3 {
+    target = 34963
+  }
+  vw.bps("{\"buffer\":0,\"byteOffset\":")
+  vw.bpn(at)
+  vw.bps(",\"byteLength\":")
+  vw.bpn(bytes)
+  vw.bps(",\"target\":")
+  vw.bpn(target)
+  vw.bps("}")
+  ac.bps("{\"bufferView\":")
+  ac.bpn(id)
+  ac.bps(",\"count\":")
+  ac.bpn(count)
+  ? kind == 3 {
+    ac.bps(",\"componentType\":5125,\"type\":\"SCALAR\"}")
+  } : ? kind == 2 {
+    ac.bps(",\"componentType\":5123,\"normalized\":true,\"type\":\"VEC4\"}")
+  } : {
+    ac.bps(",\"componentType\":5126,\"type\":\"VEC3\"")
+    ? kind == 0 {
+      ac.bps(",\"min\":[")
+      * i 0 3 {
+        glb_comma(ac, i == 0)
+        ac.bpf(f64(lo[i]), 12)
+      }
+      ac.bps("],\"max\":[")
+      * i 0 3 {
+        glb_comma(ac, i == 0)
+        ac.bpf(f64(hi[i]), 12)
+      }
+      ac.bps("]")
+    }
+    ac.bps("}")
+  }
+  na' = id + 1
+  ^ id
+}
+
+; the points of one part after splitting: a mesh vertex is written once per different normal
+%GlbSplit { src %Vec<s64>, nrm %Vec<f32>, idx *u32 }
+
+@ glb_split (m *%Mesh, ns *f32) %GlbSplit {
+  $~ g %GlbSplit = %GlbSplit{ src: vnew(), nrm: vnew(), idx: *u32(new((m.nt * 12) + 4)) }
+  $ head *s64 = *s64(new((m.nv * 8) + 8))
+  * i 0 m.nv {
+    head[i] = -1
+  }
+  $~ nxt %Vec<s64> = vnew()
+  * c 0 (m.nt * 3) {
+    $ v s64 = s64(m.t[c])
+    $ x f32 = ns[c * 3]
+    $ y f32 = ns[(c * 3) + 1]
+    $ z f32 = ns[(c * 3) + 2]
+    $~ at = head[v]
+    * at >= 0 {
+      $ d f32 = ((g.nrm.p[at * 3] * x) + (g.nrm.p[(at * 3) + 1] * y) + (g.nrm.p[(at * 3) + 2] * z))
+      ? d > f32(0.9999) {
+        *<
+      }
+      at = nxt.p[at]
+    }
+    ? at < 0 {
+      at = g.src.n
+      vpush(&g.src, v)
+      vpush(&g.nrm, x)
+      vpush(&g.nrm, y)
+      vpush(&g.nrm, z)
+      vpush(&nxt, head[v])
+      head[v] = at
+    }
+    g.idx[c] = u32(at)
+  }
+  del(*u8(head))
+  vfree(&nxt)
+  ^ g
+}
+
+@ glb_material (k *%Kiln, p *%Part, mt *%Buf, strong *b) v {
+  $ q %Paint = k.paints.p[p.paint]
+  mt.bps("{\"name\":\"")
+  glb_name(mt, p.name)
+  mt.bps("\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
+  ? p.has_tint {
+    mt.bps("1,1,1,1")
+  } : {
+    mt.bpf(f64(q.r), 6)
+    mt.bpc(`,)
+    mt.bpf(f64(q.g), 6)
+    mt.bpc(`,)
+    mt.bpf(f64(q.b), 6)
+    mt.bps(",1")
+  }
+  mt.bps("],\"metallicFactor\":")
+  mt.bpf(f64(q.metal), 3)
+  mt.bps(",\"roughnessFactor\":")
+  mt.bpf(f64(q.rough), 3)
+  mt.bps("}")
+  ? q.glow > f32(0.0) {
+    $ g f64 = f64(q.glow)
+    $ w f64 = fmin(g, 1.0)
+    mt.bps(",\"emissiveFactor\":[")
+    mt.bpf(f64(q.r) * w, 6)
+    mt.bpc(`,)
+    mt.bpf(f64(q.g) * w, 6)
+    mt.bpc(`,)
+    mt.bpf(f64(q.b) * w, 6)
+    mt.bps("]")
+    ? g > 1.0 {
+      mt.bps(",\"extensions\":{\"KHR_materials_emissive_strength\":{\"emissiveStrength\":")
+      mt.bpf(g, 3)
+      mt.bps("}}")
+      strong' = 1
+    }
+  }
+  mt.bps("}")
+}
+
+@ glb_write (k *%Kiln, path %Str) s64 {
+  $~ bin %Buf = bnew()
+  $~ vw %Buf = bnew()
+  $~ ac %Buf = bnew()
+  $~ ms %Buf = bnew()
+  $~ mt %Buf = bnew()
+  $~ nd %Buf = bnew()
+  $~ sc %Buf = bnew()
+  $~ na = 0
+  $~ strong b = 0
+  * i 0 k.parts.n {
+    $ p *%Part = &k.parts.p[i]
+    $ m *%Mesh = &p.m
+    $~ nv %Vec<f32> = mesh_normals(m, p.crease)
+    $~ g %GlbSplit = glb_split(m, nv.p)
+    $ n s64 = g.src.n
+    $~ lo [3]f32
+    $~ hi [3]f32
+    $ at0 s64 = bin.n
+    * j 0 n {
+      $ v s64 = (g.src.p[j] * 3)
+      $~ q [3]f32
+      q[0] = f32(f64(m.v[v]) / 1000.0)
+      q[1] = f32(f64(m.v[v + 2]) / 1000.0)
+      q[2] = f32(f64(m.v[v + 1]) / -1000.0)
+      * c 0 3 {
+        ? (j == 0) || (q[c] < lo[c]) {
+          lo[c] = q[c]
+        }
+        ? (j == 0) || (q[c] > hi[c]) {
+          hi[c] = q[c]
+        }
+        glb_f32(&bin, q[c])
+      }
+    }
+    $ apos s64 = glb_view(&vw, &ac, &na, at0, n * 12, n, 0, &lo[0], &hi[0])
+    $ at1 s64 = bin.n
+    * j 0 n {
+      glb_f32(&bin, g.nrm.p[j * 3])
+      glb_f32(&bin, g.nrm.p[(j * 3) + 2])
+      glb_f32(&bin, -g.nrm.p[(j * 3) + 1])
+    }
+    $ anrm s64 = glb_view(&vw, &ac, &na, at1, n * 12, n, 1, &lo[0], &hi[0])
+    $~ acol = -1
+    ? p.has_tint {
+      $ at2 s64 = bin.n
+      * j 0 n {
+        $ v s64 = (g.src.p[j] * 3)
+        $~ c [3]f32
+        kiln_color(k, p, f64(m.v[v]), f64(m.v[v + 1]), f64(m.v[v + 2]), &c[0])
+        glb_u16(&bin, f64(c[0]))
+        glb_u16(&bin, f64(c[1]))
+        glb_u16(&bin, f64(c[2]))
+        glb_u16(&bin, 1.0)
+      }
+      acol = glb_view(&vw, &ac, &na, at2, n * 8, n, 2, &lo[0], &hi[0])
+    }
+    $ at3 s64 = bin.n
+    bin.bpb(*u8(g.idx), m.nt * 12)
+    $ aidx s64 = glb_view(&vw, &ac, &na, at3, m.nt * 12, m.nt * 3, 3, &lo[0], &hi[0])
+    glb_comma(&ms, i == 0)
+    ms.bps("{\"name\":\"")
+    glb_name(&ms, p.name)
+    ms.bps("\",\"primitives\":[{\"attributes\":{\"POSITION\":")
+    ms.bpn(apos)
+    ms.bps(",\"NORMAL\":")
+    ms.bpn(anrm)
+    ? acol >= 0 {
+      ms.bps(",\"COLOR_0\":")
+      ms.bpn(acol)
+    }
+    ms.bps("},\"indices\":")
+    ms.bpn(aidx)
+    ms.bps(",\"material\":")
+    ms.bpn(i)
+    ms.bps("}]}")
+    glb_comma(&mt, i == 0)
+    glb_material(k, p, &mt, &strong)
+    glb_comma(&nd, i == 0)
+    nd.bps("{\"name\":\"")
+    glb_name(&nd, p.name)
+    nd.bps("\",\"mesh\":")
+    nd.bpn(i)
+    nd.bps("}")
+    glb_comma(&sc, i == 0)
+    sc.bpn(i)
+    vfree(&nv)
+    vfree(&g.src)
+    vfree(&g.nrm)
+    del(*u8(g.idx))
+  }
+  $~ j %Buf = bnew()
+  j.bps("{\"asset\":{\"version\":\"2.0\",\"generator\":\"Kiln\"},\"scene\":0,\"scenes\":[{\"nodes\":[")
+  j.bps(bstr(&sc))
+  j.bps("]}],\"nodes\":[")
+  j.bps(bstr(&nd))
+  j.bps("],\"meshes\":[")
+  j.bps(bstr(&ms))
+  j.bps("],\"materials\":[")
+  j.bps(bstr(&mt))
+  j.bps("],\"accessors\":[")
+  j.bps(bstr(&ac))
+  j.bps("],\"bufferViews\":[")
+  j.bps(bstr(&vw))
+  j.bps("],\"buffers\":[{\"byteLength\":")
+  j.bpn(bin.n)
+  j.bps("}]")
+  ? strong {
+    j.bps(",\"extensionsUsed\":[\"KHR_materials_emissive_strength\"]")
+  }
+  j.bps("}")
+  * (j.n % 4) != 0 {
+    j.bpc(` )
+  }
+  $~ o %Buf = bnew()
+  o.bps("glTF")
+  glb_u32(&o, 2)
+  glb_u32(&o, 28 + (j.n + bin.n))
+  glb_u32(&o, j.n)
+  o.bps("JSON")
+  o.bpb(j.p, j.n)
+  glb_u32(&o, bin.n)
+  o.bps("BIN")
+  o.bpc(0)
+  o.bpb(bin.p, bin.n)
+  ?? write_file(path, bstr(&o)) {
+    |Ok(n) {
+      ^ 0
+    }
+    |Err(code) {
+      ^ code
+    }
+  }
+}

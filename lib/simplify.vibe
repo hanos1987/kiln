@@ -1,0 +1,1154 @@
+; simplify.vibe: fewer triangles, same shape. Quadric edge collapse with the checks a model needs:
+; a watertight mesh stays watertight, no flipped or sliver triangles, sharp creases kept, tag
+; borders kept, and the box of the input kept.
+;
+;   mesh_simplify(&m, target) %SimpReport            reduce m in place to about target triangles
+;   mesh_simplify_opts(&m, &tags, o) %SimpReport     the same, with options; tags: one s32 per triangle
+;                                                    (or an empty vec), carried through
+;   simp_opts(target) %SimpOpts                      defaults: no error cap, crease 40 deg, keep bounds
+;   simp_print(&r)                                   one summary line
+;   mesh_normals(&m, angle_deg) %Vec<f32>            9 floats per triangle, a normal per corner:
+;                                                    smooth across edges under angle_deg, split above it
+;
+; Millimeters. The report's qerr is the largest square root of the quadric error of any collapse. It
+; grows with the number of triangles a vertex absorbs, so it is not a distance to the first surface.
+; max_qerr in the options caps it (collapses above it are refused).
+; The same input always gives the same output: ties break by vertex index.
+
+<<"mesh.vibe"
+<<"heap.vibe"
+<<"math.vibe"
+
+; weight of a crease or tag-border penalty plane, per mm squared of edge length
+$$ SIMP_PEN f64 = 1000.0
+; "no cap" for max_qerr
+$$ SIMP_NO_CAP f64 = 1.0e30
+
+%SimpOpts { target s64, max_qerr f64, crease_deg f64, keep_bounds s64 }
+
+%SimpReport { tris_in s64, tris_out s64, qerr f64, collapses s64, refused s64 }
+
+; one heap entry: cost, the two vertices (ea survives), and their versions when it was made
+%SimpCand { c f64, ea s32, eb s32, va s32, vb s32 }
+
+%Simp {
+  nv s64,
+  nt s64,
+  nalive s64,
+  target s64,
+  max_qerr f64,
+  cos_crease f64,
+  keep s64,
+  margin f64,
+  bx0 f64, by0 f64, bz0 f64,
+  bx1 f64, by1 f64, bz1 f64,
+  px *f64, py *f64, pz *f64,
+  tn *f64,
+  qv *f64,
+  qb *f64,
+  ver *s64,
+  gone *s64,
+  corner *s64,
+  border *s64,
+  ahead *s64,
+  atail *s64,
+  ent_tri *s64,
+  ent_nx *s64,
+  tv *s64,
+  alive *s64,
+  tag *s64,
+  mA *s64,
+  mB *s64,
+  stamp s64,
+  hp %Vec<%SimpCand>,
+  ex f64, ey f64, ez f64,
+  eerr f64,
+  collapses s64,
+  refused s64,
+  emax2 f64
+}
+
+; ---- small helpers -----------------------------------------------------------
+
+@ simp_zf (n s64) *f64 {
+  $~ m s64 = n
+  ? m < 1 {
+    m = 1
+  }
+  $ p *f64 = *f64(new(m * 8))
+  set(*u8(p), 0, m * 8)
+  ^ p
+}
+
+@ simp_zi (n s64) *s64 {
+  $~ m s64 = n
+  ? m < 1 {
+    m = 1
+  }
+  $ p *s64 = *s64(new(m * 8))
+  set(*u8(p), 0, m * 8)
+  ^ p
+}
+
+; add the plane (a, b, c, d) with weight w to the 10 numbers of one vertex quadric at off
+@ simp_qadd (q *f64, off s64, a f64, b f64, c f64, d f64, w f64) v {
+  q[off] += w * a * a
+  q[off + 1] += w * a * b
+  q[off + 2] += w * a * c
+  q[off + 3] += w * a * d
+  q[off + 4] += w * b * b
+  q[off + 5] += w * b * c
+  q[off + 6] += w * b * d
+  q[off + 7] += w * c * c
+  q[off + 8] += w * c * d
+  q[off + 9] += w * d * d
+}
+
+; entry k of the summed quadric of a and b; pen 1 adds their penalty quadrics too
+@ simp_qs (s *%Simp, a s64, b s64, k s64, pen s64) f64 {
+  $~ v f64 = s.qv[(a * 10) + k] + s.qv[(b * 10) + k]
+  ? pen != 0 {
+    v = v + s.qb[(a * 10) + k] + s.qb[(b * 10) + k]
+  }
+  ^ v
+}
+
+; the quadric error at (x, y, z) of the 10 numbers in q (layout as simp_qadd)
+@ simp_evq (q *f64, x f64, y f64, z f64) f64 {
+  $~ e f64 = q[9]
+  e += q[0] * x * x
+  e += q[4] * y * y
+  e += q[7] * z * z
+  e += 2.0 * (q[1] * x * y)
+  e += 2.0 * (q[2] * x * z)
+  e += 2.0 * (q[3] * x)
+  e += 2.0 * (q[5] * y * z)
+  e += 2.0 * (q[6] * y)
+  e += 2.0 * (q[8] * z)
+  ^ e
+}
+
+; ---- the collapse position ---------------------------------------------------
+
+; Places the merge of a and b: sets ex ey ez (the position) and eerr (the plane error there),
+; and returns the full cost. The 3x3 solve when well conditioned, else the best of the
+; two ends and the midpoint.
+@ simp_solve (s *%Simp, a s64, b s64) f64 {
+  $~ q [10]f64
+  $~ qp [10]f64
+  ; the two summed quadrics, written out (this runs once per candidate, so no calls in the loop)
+  * k 0 10 {
+    $ ia s64 = (a * 10) + k
+    $ ib s64 = (b * 10) + k
+    qp[k] = s.qv[ia] + s.qv[ib]
+    q[k] = qp[k] + s.qb[ia] + s.qb[ib]
+  }
+  $ aa f64 = q[0]
+  $ ab f64 = q[1]
+  $ ac f64 = q[2]
+  $ ad f64 = q[3]
+  $ bb f64 = q[4]
+  $ bc f64 = q[5]
+  $ bd f64 = q[6]
+  $ cc f64 = q[7]
+  $ cd f64 = q[8]
+  $ r0 f64 = 0.0 - ad
+  $ r1 f64 = 0.0 - bd
+  $ r2 f64 = 0.0 - cd
+  $ m1 f64 = (bb * cc) - (bc * bc)
+  $ m2 f64 = (ab * cc) - (bc * ac)
+  $ m3 f64 = (ab * bc) - (bb * ac)
+  $ det f64 = ((aa * m1) - (ab * m2)) + (ac * m3)
+  $ sc f64 = fmax(fmax(fabs(aa), fabs(bb)), fabs(cc))
+  $ lim f64 = ((sc * sc * sc)) * 0.0000001
+  $ well b = (fabs(det) > lim) && (sc > 0.0)
+  ? well {
+    $ dx f64 = ((r0 * m1) - (ab * ((r1 * cc) - (bc * r2)))) + (ac * ((r1 * bc) - (bb * r2)))
+    $ dy f64 = ((aa * ((r1 * cc) - (bc * r2))) - (r0 * ((ab * cc) - (bc * ac)))) + (ac * ((ab * r2) - (r1 * ac)))
+    $ dz f64 = ((aa * ((bb * r2) - (r1 * bc))) - (ab * ((ab * r2) - (r1 * ac)))) + (r0 * ((ab * bc) - (bb * ac)))
+    s.ex = dx / det
+    s.ey = dy / det
+    s.ez = dz / det
+  } : {
+    $ ax f64 = s.px[a]
+    $ ay f64 = s.py[a]
+    $ az f64 = s.pz[a]
+    $ bx f64 = s.px[b]
+    $ by f64 = s.py[b]
+    $ bz f64 = s.pz[b]
+    $~ best f64 = simp_evq(q, ax, ay, az)
+    s.ex = ax
+    s.ey = ay
+    s.ez = az
+    $ cb f64 = simp_evq(q, bx, by, bz)
+    ? cb < best {
+      best = cb
+      s.ex = bx
+      s.ey = by
+      s.ez = bz
+    }
+    $ mx f64 = (ax + bx) * 0.5
+    $ my f64 = (ay + by) * 0.5
+    $ mz f64 = (az + bz) * 0.5
+    $ cm f64 = simp_evq(q, mx, my, mz)
+    ? cm < best {
+      s.ex = mx
+      s.ey = my
+      s.ez = mz
+    }
+  }
+  $ cost f64 = simp_evq(q, s.ex, s.ey, s.ez)
+  s.eerr = simp_evq(qp, s.ex, s.ey, s.ez)
+  ^ cost
+}
+
+; ---- the heap: candidates ordered by cost, then by vertex indices ------------
+
+; does candidate x come before the entry at index j of the heap h?
+@ simp_before_x (x %SimpCand, h *%Vec<%SimpCand>, j s64) b {
+  ? x.c != h.p[j].c {
+    ^ x.c < h.p[j].c
+  }
+  ? x.ea != h.p[j].ea {
+    ^ x.ea < h.p[j].ea
+  }
+  ^ x.eb < h.p[j].eb
+}
+
+; move the entry at start up until its parent comes before it. A hole, not swaps: each level is one copy.
+@ simp_up (h *%Vec<%SimpCand>, start s64) v {
+  $ x %SimpCand = h.p[start]
+  $~ i s64 = start
+  * i > 0 {
+    $ par s64 = (i - 1) / 2
+    ? simp_before_x(x, h, par) {
+      h.p[i] = h.p[par]
+      i = par
+    } : {
+      *<
+    }
+  }
+  h.p[i] = x
+}
+
+; move the entry at start down until both its children come after it. The comparisons are written
+; out (cost, then the two vertex indices), not called, because this is the hottest loop in the simplifier.
+@ simp_down (h *%Vec<%SimpCand>, start s64) v {
+  $ x %SimpCand = h.p[start]
+  $~ i s64 = start
+  $~ lc s64 = (2 * i) + 1
+  * lc < h.n {
+    $~ m s64 = lc
+    $ rc s64 = lc + 1
+    ? rc < h.n {
+      $ rcc f64 = h.p[rc].c
+      $ lcc f64 = h.p[lc].c
+      $~ right b = (rcc < lcc) || ((rcc == lcc) && ((h.p[rc].ea < h.p[lc].ea) || ((h.p[rc].ea == h.p[lc].ea) && (h.p[rc].eb < h.p[lc].eb))))
+      ? right {
+        m = rc
+      }
+    }
+    $ mc f64 = h.p[m].c
+    $~ up b = (mc < x.c) || ((mc == x.c) && ((h.p[m].ea < x.ea) || ((h.p[m].ea == x.ea) && (h.p[m].eb < x.eb))))
+    ? up {
+      h.p[i] = h.p[m]
+      i = m
+      lc = (2 * i) + 1
+    } : {
+      *<
+    }
+  }
+  h.p[i] = x
+}
+
+; queue candidate: collapse the edge (lo, hi) with lo surviving
+@ simp_push (s *%Simp, x s64, y s64) v {
+  $~ lo s64 = x
+  $~ hi s64 = y
+  ? x > y {
+    lo = y
+    hi = x
+  }
+  ? lo == hi {
+    ^
+  }
+  $ cost f64 = simp_solve(s, lo, hi)
+  $ cd %SimpCand = %SimpCand{ c: cost, ea: s32(lo), eb: s32(hi), va: s32(s.ver[lo]), vb: s32(s.ver[hi]) }
+  vpush(&s.hp, cd)
+  simp_up(&s.hp, s.hp.n - 1)
+}
+
+; push the three edges of triangle t
+@ simp_push_tri (s *%Simp, t s64) v {
+  * k 0 3 {
+    $ k2 s64 = (k + 1) % 3
+    $ xa s64 = s.tv[(3 * t) + k]
+    $ xb s64 = s.tv[(3 * t) + k2]
+    simp_push(s, xa, xb)
+  }
+}
+
+@ simp_hpop (s *%Simp) %SimpCand {
+  $ top %SimpCand = s.hp.p[0]
+  $ tail s64 = s.hp.n - 1
+  s.hp.p[0] = s.hp.p[tail]
+  s.hp.n = tail
+  simp_down(&s.hp, 0)
+  ^ top
+}
+
+; ---- triangles and vertex rings ----------------------------------------------
+
+@ simp_has (s *%Simp, t s64, v s64) b {
+  $ o s64 = 3 * t
+  ^ ((s.tv[o] == v) || (s.tv[o + 1] == v)) || (s.tv[o + 2] == v)
+}
+
+; drop dead and stale entries from the ring of vertex v
+@ simp_cull (s *%Simp, v s64) v {
+  $~ prev s64 = -1
+  $~ e s64 = s.ahead[v]
+  * e >= 0 {
+    $ nx s64 = s.ent_nx[e]
+    $ t s64 = s.ent_tri[e]
+    $ o3 s64 = 3 * t
+    $ hit b = ((s.tv[o3] == v) || (s.tv[o3 + 1] == v)) || (s.tv[o3 + 2] == v)
+    ? (s.alive[t] == 0) || (!hit) {
+      ? prev < 0 {
+        s.ahead[v] = nx
+      } : {
+        s.ent_nx[prev] = nx
+      }
+      ? e == s.atail[v] {
+        s.atail[v] = prev
+      }
+    } : {
+      prev = e
+    }
+    e = nx
+  }
+}
+
+; the ring of b goes onto the end of the ring of a
+@ simp_join (s *%Simp, a s64, b s64) v {
+  ? s.ahead[b] < 0 {
+    ^
+  }
+  ? s.ahead[a] < 0 {
+    s.ahead[a] = s.ahead[b]
+    s.atail[a] = s.atail[b]
+  } : {
+    s.ent_nx[s.atail[a]] = s.ahead[b]
+    s.atail[a] = s.atail[b]
+  }
+  s.ahead[b] = -1
+  s.atail[b] = -1
+}
+
+; the other triangle on the edge (a, bv) of triangle t, or -1 for a boundary edge
+@ simp_other (s *%Simp, t s64, a s64, bv s64) s64 {
+  $~ e s64 = s.ahead[a]
+  * e >= 0 {
+    $ u s64 = s.ent_tri[e]
+    ? (u != t) && simp_has(s, u, bv) {
+      ^ u
+    }
+    e = s.ent_nx[e]
+  }
+  ^ -1
+}
+
+; mark the vertices of triangle t other than a with stamp st, in mA
+@ simp_mark (s *%Simp, t s64, a s64, st s64) v {
+  * k 0 3 {
+    $ x s64 = s.tv[(3 * t) + k]
+    ? x != a {
+      s.mA[x] = st
+    }
+  }
+}
+
+; the flip and sliver test for triangle t when a and b merge: its normal must keep pointing the
+; same way (within 90 degrees) and must not shrink to a sliver. a and b move to (ex, ey, ez).
+@ simp_flip_ok (s *%Simp, t s64, a s64, b s64) b {
+  $ o s64 = 3 * t
+  $ v0 s64 = s.tv[o]
+  $ v1 s64 = s.tv[o + 1]
+  $ v2 s64 = s.tv[o + 2]
+  $ mv0 b = ((v0 == a) || (v0 == b))
+  $ mv1 b = ((v1 == a) || (v1 == b))
+  $ mv2 b = ((v2 == a) || (v2 == b))
+
+  ; the normal now, from the current positions
+  $ p0x f64 = s.px[v0]
+  $ p0y f64 = s.py[v0]
+  $ p0z f64 = s.pz[v0]
+  $ p1x f64 = s.px[v1]
+  $ p1y f64 = s.py[v1]
+  $ p1z f64 = s.pz[v1]
+  $ p2x f64 = s.px[v2]
+  $ p2y f64 = s.py[v2]
+  $ p2z f64 = s.pz[v2]
+  $ ax f64 = p1x - p0x
+  $ ay f64 = p1y - p0y
+  $ az f64 = p1z - p0z
+  $ bx f64 = p2x - p0x
+  $ by f64 = p2y - p0y
+  $ bz f64 = p2z - p0z
+  $ n0x f64 = (ay * bz) - (az * by)
+  $ n0y f64 = (az * bx) - (ax * bz)
+  $ n0z f64 = (ax * by) - (ay * bx)
+
+  ; the normal after: a and b are at the solved position
+  $~ q0x f64 = p0x
+  $~ q0y f64 = p0y
+  $~ q0z f64 = p0z
+  $~ q1x f64 = p1x
+  $~ q1y f64 = p1y
+  $~ q1z f64 = p1z
+  $~ q2x f64 = p2x
+  $~ q2y f64 = p2y
+  $~ q2z f64 = p2z
+  ? mv0 {
+    q0x = s.ex
+    q0y = s.ey
+    q0z = s.ez
+  }
+  ? mv1 {
+    q1x = s.ex
+    q1y = s.ey
+    q1z = s.ez
+  }
+  ? mv2 {
+    q2x = s.ex
+    q2y = s.ey
+    q2z = s.ez
+  }
+  $ cx f64 = q1x - q0x
+  $ cy f64 = q1y - q0y
+  $ cz f64 = q1z - q0z
+  $ dx f64 = q2x - q0x
+  $ dy f64 = q2y - q0y
+  $ dz f64 = q2z - q0z
+  $ n1x f64 = (cy * dz) - (cz * dy)
+  $ n1y f64 = (cz * dx) - (cx * dz)
+  $ n1z f64 = (cx * dy) - (cy * dx)
+
+  ; the longest squared edge of the new triangle
+  $ e01 f64 = (cx * cx) + (cy * cy) + (cz * cz)
+  $ e02 f64 = (dx * dx) + (dy * dy) + (dz * dz)
+  $ fx f64 = dx - cx
+  $ fy f64 = dy - cy
+  $ fz f64 = dz - cz
+  $ e12 f64 = (fx * fx) + (fy * fy) + (fz * fz)
+  $~ lm f64 = e01
+  ? e02 > lm {
+    lm = e02
+  }
+  ? e12 > lm {
+    lm = e12
+  }
+
+  $ dt f64 = (n0x * n1x) + (n0y * n1y) + (n0z * n1z)
+  $ l2 f64 = (n1x * n1x) + (n1y * n1y) + (n1z * n1z)
+  ^ (dt > 0.0) && (l2 >= ((0.000001 * lm) * lm))
+}
+
+; is the solved position outside the input's box (with the 0.5% margin)?
+@ simp_outside (s *%Simp) b {
+  $ m f64 = s.margin
+  $~ bad s64 = 0
+  ? s.ex < (s.bx0 - m) {
+    bad = 1
+  }
+  ? s.ex > (s.bx1 + m) {
+    bad = 1
+  }
+  ? s.ey < (s.by0 - m) {
+    bad = 1
+  }
+  ? s.ey > (s.by1 + m) {
+    bad = 1
+  }
+  ? s.ez < (s.bz0 - m) {
+    bad = 1
+  }
+  ? s.ez > (s.bz1 + m) {
+    bad = 1
+  }
+  ^ bad != 0
+}
+
+; ---- one collapse ------------------------------------------------------------
+
+; collapse the edge (a, b) into a if every check passes. 1 done, 0 refused, -1 no such edge.
+@ simp_try (s *%Simp, a s64, b s64) s64 {
+  ? (s.gone[a] != 0) || (s.gone[b] != 0) {
+    ^ -1
+  }
+  ? (s.corner[a] != 0) || (s.corner[b] != 0) {
+    ^ 0
+  }
+  simp_cull(s, a)
+  simp_cull(s, b)
+
+  ; the triangles on the edge: 2 for an inside edge, 1 at a hole, 0 when there is no edge
+  $~ shared s64 = 0
+  $~ tdiff s64 = 0
+  $~ t0 s64 = -1
+  $~ e s64 = s.ahead[a]
+  * e >= 0 {
+    $ t s64 = s.ent_tri[e]
+    $ ot s64 = 3 * t
+    ? ((s.tv[ot] == b) || (s.tv[ot + 1] == b)) || (s.tv[ot + 2] == b) {
+      shared += 1
+      ? t0 < 0 {
+        t0 = s.tag[t]
+      }
+      ? s.tag[t] != t0 {
+        tdiff = 1
+      }
+    }
+    e = s.ent_nx[e]
+  }
+  ? shared == 0 {
+    ^ -1
+  }
+  ? shared != 2 {
+    ^ 0
+  }
+  ; a border vertex moves only along a border edge (one whose two triangles have different tags)
+  $ bord b = ((s.border[a] != 0) || (s.border[b] != 0))
+  ? bord && (tdiff == 0) {
+    ^ 0
+  }
+
+  ; link condition: the shared neighbors are exactly the two opposite vertices
+  s.stamp += 1
+  $ st s64 = s.stamp
+  e = s.ahead[a]
+  * e >= 0 {
+    simp_mark(s, s.ent_tri[e], a, st)
+    e = s.ent_nx[e]
+  }
+  $~ common s64 = 0
+  e = s.ahead[b]
+  * e >= 0 {
+    $ tb s64 = s.ent_tri[e]
+    * k 0 3 {
+      $ x s64 = s.tv[(3 * tb) + k]
+      ? (x != a) && (x != b) {
+        ? (s.mA[x] == st) && (s.mB[x] != st) {
+          s.mB[x] = st
+          common += 1
+        }
+      }
+    }
+    e = s.ent_nx[e]
+  }
+  ? common != 2 {
+    ^ 0
+  }
+
+  ; the place: error cap, then the box
+  simp_solve(s, a, b)
+  ? s.eerr > (s.max_qerr * s.max_qerr) {
+    ^ 0
+  }
+  ? s.keep != 0 {
+    ? simp_outside(s) {
+      ^ 0
+    }
+  }
+
+  ; no triangle may flip or sliver (the triangles with both a and b go away, so skip them)
+  e = s.ahead[a]
+  * e >= 0 {
+    $ ta s64 = s.ent_tri[e]
+    $ oa s64 = 3 * ta
+    ? (!(((s.tv[oa] == b) || (s.tv[oa + 1] == b)) || (s.tv[oa + 2] == b))) && (!simp_flip_ok(s, ta, a, b)) {
+      ^ 0
+    }
+    e = s.ent_nx[e]
+  }
+  e = s.ahead[b]
+  * e >= 0 {
+    $ tb2 s64 = s.ent_tri[e]
+    $ ob2 s64 = 3 * tb2
+    ? (!(((s.tv[ob2] == a) || (s.tv[ob2 + 1] == a)) || (s.tv[ob2 + 2] == a))) && (!simp_flip_ok(s, tb2, a, b)) {
+      ^ 0
+    }
+    e = s.ent_nx[e]
+  }
+
+  ; commit: b's corners move to a, the triangles with both go
+  s.px[a] = s.ex
+  s.py[a] = s.ey
+  s.pz[a] = s.ez
+  $~ killed s64 = 0
+  e = s.ahead[b]
+  * e >= 0 {
+    $ tk s64 = s.ent_tri[e]
+    ? simp_has(s, tk, a) {
+      s.alive[tk] = 0
+      killed += 1
+    } : {
+      * k 0 3 {
+        ? s.tv[(3 * tk) + k] == b {
+          s.tv[(3 * tk) + k] = a
+        }
+      }
+    }
+    e = s.ent_nx[e]
+  }
+  simp_join(s, a, b)
+  * k 0 10 {
+    s.qv[(a * 10) + k] += s.qv[(b * 10) + k]
+    s.qb[(a * 10) + k] += s.qb[(b * 10) + k]
+  }
+  ? s.border[b] != 0 {
+    s.border[a] = 1
+  }
+  s.gone[b] = 1
+  s.ver[a] += 1
+  s.ver[b] += 1
+  s.nalive -= killed
+  s.collapses += 1
+  ? s.eerr > s.emax2 {
+    s.emax2 = s.eerr
+  }
+
+  ; the edges at a changed: they go back in the queue. Each one once: from each triangle at a,
+  ; the edge that leaves a in the triangle's order
+  simp_cull(s, a)
+  e = s.ahead[a]
+  * e >= 0 {
+    $ tr s64 = s.ent_tri[e]
+    * k 0 3 {
+      ? s.tv[(3 * tr) + k] == a {
+        simp_push(s, a, s.tv[(3 * tr) + ((k + 1) % 3)])
+      }
+    }
+    e = s.ent_nx[e]
+  }
+  ^ 1
+}
+
+; ---- setup -------------------------------------------------------------------
+
+; the penalty plane of triangle t along its edge (a, bv): it holds the edge in place
+@ simp_pen (s *%Simp, t s64, a s64, bv s64) v {
+  $ ex f64 = s.px[bv] - s.px[a]
+  $ ey f64 = s.py[bv] - s.py[a]
+  $ ez f64 = s.pz[bv] - s.pz[a]
+  $ el2 f64 = (ex * ex) + (ey * ey) + (ez * ez)
+  ? el2 == 0.0 {
+    ^
+  }
+  $ el f64 = \sqrt(el2)
+  $ ux f64 = ex / el
+  $ uy f64 = ey / el
+  $ uz f64 = ez / el
+  $ nx f64 = s.tn[3 * t]
+  $ ny f64 = s.tn[(3 * t) + 1]
+  $ nz f64 = s.tn[(3 * t) + 2]
+  ; the plane through the edge, perpendicular to the triangle
+  $ mx f64 = (ny * uz) - (nz * uy)
+  $ my f64 = (nz * ux) - (nx * uz)
+  $ mz f64 = (nx * uy) - (ny * ux)
+  $ d f64 = 0.0 - ((mx * s.px[a]) + (my * s.py[a]) + (mz * s.pz[a]))
+  $ w f64 = SIMP_PEN * el2
+  simp_qadd(s.qb, a * 10, mx, my, mz, d, w)
+  simp_qadd(s.qb, bv * 10, mx, my, mz, d, w)
+}
+
+; dot product of the unit normals of triangles t and u
+@ simp_ndot (s *%Simp, t s64, u s64) f64 {
+  ^ (s.tn[3 * t] * s.tn[3 * u]) + (s.tn[(3 * t) + 1] * s.tn[(3 * u) + 1]) + (s.tn[(3 * t) + 2] * s.tn[(3 * u) + 2])
+}
+
+@ simp_init (s *%Simp, m *%Mesh, tags *%Vec<s32>, tagged b, o %SimpOpts) v {
+  $ nv s64 = m.nv
+  $ nt s64 = m.nt
+  s.nv = nv
+  s.nt = nt
+  s.nalive = nt
+  s.target = o.target
+  s.max_qerr = o.max_qerr
+  s.cos_crease = cos((o.crease_deg * M_PI) / 180.0)
+  s.keep = o.keep_bounds
+  s.px = simp_zf(nv)
+  s.py = simp_zf(nv)
+  s.pz = simp_zf(nv)
+  s.tn = simp_zf(nt * 3)
+  s.qv = simp_zf(nv * 10)
+  s.qb = simp_zf(nv * 10)
+  s.ver = simp_zi(nv)
+  s.gone = simp_zi(nv)
+  s.corner = simp_zi(nv)
+  s.border = simp_zi(nv)
+  s.ahead = simp_zi(nv)
+  s.atail = simp_zi(nv)
+  s.ent_tri = simp_zi(nt * 3)
+  s.ent_nx = simp_zi(nt * 3)
+  s.tv = simp_zi(nt * 3)
+  s.alive = simp_zi(nt)
+  s.tag = simp_zi(nt)
+  s.mA = simp_zi(nv)
+  s.mB = simp_zi(nv)
+  s.hp = vnew<%SimpCand>()
+
+  * v 0 nv {
+    s.px[v] = f64(m.v[3 * v])
+    s.py[v] = f64(m.v[(3 * v) + 1])
+    s.pz[v] = f64(m.v[(3 * v) + 2])
+    s.ahead[v] = -1
+    s.atail[v] = -1
+  }
+
+  ; corners as entries: entry i is corner i of triangle i / 3, on the ring of its vertex
+  * i 0 (nt * 3) {
+    $ vi s64 = s64(m.t[i])
+    s.tv[i] = vi
+    s.ent_tri[i] = i / 3
+    s.ent_nx[i] = -1
+    ? s.ahead[vi] < 0 {
+      s.atail[vi] = i
+    }
+    s.ent_nx[i] = s.ahead[vi]
+    s.ahead[vi] = i
+  }
+  * t 0 nt {
+    s.alive[t] = 1
+    ? tagged {
+      s.tag[t] = s64(tags.p[t])
+    }
+  }
+
+  ; the box of the input
+  ? nv > 0 {
+    s.bx0 = s.px[0]
+    s.by0 = s.py[0]
+    s.bz0 = s.pz[0]
+    s.bx1 = s.px[0]
+    s.by1 = s.py[0]
+    s.bz1 = s.pz[0]
+    * v 1 nv {
+      ? s.px[v] < s.bx0 {
+        s.bx0 = s.px[v]
+      }
+      ? s.px[v] > s.bx1 {
+        s.bx1 = s.px[v]
+      }
+      ? s.py[v] < s.by0 {
+        s.by0 = s.py[v]
+      }
+      ? s.py[v] > s.by1 {
+        s.by1 = s.py[v]
+      }
+      ? s.pz[v] < s.bz0 {
+        s.bz0 = s.pz[v]
+      }
+      ? s.pz[v] > s.bz1 {
+        s.bz1 = s.pz[v]
+      }
+    }
+  }
+  $~ ext f64 = s.bx1 - s.bx0
+  ? (s.by1 - s.by0) > ext {
+    ext = s.by1 - s.by0
+  }
+  ? (s.bz1 - s.bz0) > ext {
+    ext = s.bz1 - s.bz0
+  }
+  s.margin = 0.005 * ext
+
+  ; plane quadrics, and the unit normal of each triangle
+  * t 0 nt {
+    $ o3 s64 = 3 * t
+    $ ia s64 = s.tv[o3]
+    $ ib s64 = s.tv[o3 + 1]
+    $ ic s64 = s.tv[o3 + 2]
+    $ ux f64 = s.px[ib] - s.px[ia]
+    $ uy f64 = s.py[ib] - s.py[ia]
+    $ uz f64 = s.pz[ib] - s.pz[ia]
+    $ wx f64 = s.px[ic] - s.px[ia]
+    $ wy f64 = s.py[ic] - s.py[ia]
+    $ wz f64 = s.pz[ic] - s.pz[ia]
+    $~ nx f64 = (uy * wz) - (uz * wy)
+    $~ ny f64 = (uz * wx) - (ux * wz)
+    $~ nz f64 = (ux * wy) - (uy * wx)
+    $ len f64 = \sqrt((nx * nx) + (ny * ny) + (nz * nz))
+    ? len > 0.0 {
+      nx = nx / len
+      ny = ny / len
+      nz = nz / len
+      s.tn[o3] = nx
+      s.tn[o3 + 1] = ny
+      s.tn[o3 + 2] = nz
+      $ d f64 = 0.0 - ((nx * s.px[ia]) + (ny * s.py[ia]) + (nz * s.pz[ia]))
+      simp_qadd(s.qv, ia * 10, nx, ny, nz, d, 1.0)
+      simp_qadd(s.qv, ib * 10, nx, ny, nz, d, 1.0)
+      simp_qadd(s.qv, ic * 10, nx, ny, nz, d, 1.0)
+    }
+  }
+
+  ; creases, tag borders and holes: a penalty plane from each side of the edge, and the edge's
+  ; vertices marked as border
+  * t 0 nt {
+    $ o3 s64 = 3 * t
+    * k 0 3 {
+      $ k2 s64 = (k + 1) % 3
+      $ a s64 = s.tv[o3 + k]
+      $ bv s64 = s.tv[o3 + k2]
+      $ u s64 = simp_other(s, t, a, bv)
+      ? u < 0 {
+        simp_pen(s, t, a, bv)
+        s.border[a] = 1
+        s.border[bv] = 1
+      } : {
+        ? simp_ndot(s, t, u) < s.cos_crease {
+          simp_pen(s, t, a, bv)
+        }
+        ? s.tag[t] != s.tag[u] {
+          simp_pen(s, t, a, bv)
+          s.border[a] = 1
+          s.border[bv] = 1
+        }
+      }
+    }
+  }
+
+  ; a vertex where three or more tags meet never moves
+  ? tagged {
+    * v 0 nv {
+      $~ f s64 = -1
+      $~ g s64 = -1
+      $~ e s64 = s.ahead[v]
+      * e >= 0 {
+        $ tg s64 = s.tag[s.ent_tri[e]]
+        ? f < 0 {
+          f = tg
+        } : {
+          ? (tg != f) && (g >= 0) && (tg != g) {
+            s.corner[v] = 1
+          }
+          ? (tg != f) && (g < 0) {
+            g = tg
+          }
+        }
+        e = s.ent_nx[e]
+      }
+    }
+  }
+
+  ; the queue: every edge once (from the triangle where it runs low to high)
+  * t 0 nt {
+    * k 0 3 {
+      $ k2 s64 = (k + 1) % 3
+      $ xa s64 = s.tv[(3 * t) + k]
+      $ xb s64 = s.tv[(3 * t) + k2]
+      ? xa < xb {
+        simp_push(s, xa, xb)
+      }
+    }
+  }
+}
+
+@ simp_free (s *%Simp) v {
+  del(*u8(s.px))
+  del(*u8(s.py))
+  del(*u8(s.pz))
+  del(*u8(s.tn))
+  del(*u8(s.qv))
+  del(*u8(s.qb))
+  del(*u8(s.ver))
+  del(*u8(s.gone))
+  del(*u8(s.corner))
+  del(*u8(s.border))
+  del(*u8(s.ahead))
+  del(*u8(s.atail))
+  del(*u8(s.ent_tri))
+  del(*u8(s.ent_nx))
+  del(*u8(s.tv))
+  del(*u8(s.alive))
+  del(*u8(s.tag))
+  del(*u8(s.mA))
+  del(*u8(s.mB))
+  vfree(&s.hp)
+}
+
+; the main loop: take the cheapest candidate until the target is reached or the queue is empty
+@ simp_run (s *%Simp) v {
+  * (s.nalive > s.target) && (s.hp.n > 0) {
+    $ c %SimpCand = simp_hpop(s)
+    ? (s.gone[s64(c.ea)] != 0) || (s.gone[s64(c.eb)] != 0) {
+      *>
+    }
+    ? (s.ver[s64(c.ea)] != s64(c.va)) || (s.ver[s64(c.eb)] != s64(c.vb)) {
+      *>
+    }
+    $ r s64 = simp_try(s, s64(c.ea), s64(c.eb))
+    ? r == 0 {
+      s.refused += 1
+    }
+  }
+}
+
+; write the survivors back into m (vertices and triangles renumbered in order, orientation
+; kept), and the tags with them
+@ simp_compact (s *%Simp, m *%Mesh, tags *%Vec<s32>, tagged b) v {
+  $ nv s64 = s.nv
+  $ nt s64 = s.nt
+  $ newv *s64 = simp_zi(nv)
+  * v 0 nv {
+    newv[v] = -1
+  }
+  * t 0 nt {
+    ? s.alive[t] != 0 {
+      * k 0 3 {
+        newv[s.tv[(3 * t) + k]] = -2
+      }
+    }
+  }
+  $~ cnt s64 = 0
+  * v 0 nv {
+    ? newv[v] == -2 {
+      newv[v] = cnt
+      cnt += 1
+    }
+  }
+  * v 0 nv {
+    ? newv[v] >= 0 {
+      $ ni s64 = newv[v]
+      m.v[3 * ni] = f32(s.px[v])
+      m.v[(3 * ni) + 1] = f32(s.py[v])
+      m.v[(3 * ni) + 2] = f32(s.pz[v])
+    }
+  }
+  $~ j s64 = 0
+  * t 0 nt {
+    ? s.alive[t] != 0 {
+      * k 0 3 {
+        m.t[(3 * j) + k] = u32(newv[s.tv[(3 * t) + k]])
+      }
+      ? tagged {
+        tags.p[j] = s32(s.tag[t])
+      }
+      j += 1
+    }
+  }
+  m.nv = cnt
+  m.nt = j
+  ? tagged {
+    tags.n = j
+  }
+  del(*u8(newv))
+}
+
+; ---- the API -----------------------------------------------------------------
+
+@ simp_opts (target s64) %SimpOpts {
+  ^ %SimpOpts{ target: target, max_qerr: SIMP_NO_CAP, crease_deg: 40.0, keep_bounds: 1 }
+}
+
+@ simp_print (r *%SimpReport) v {
+  \print("simplify tris {} -> {}  qerr {.2}  refused {}\n", r.tris_in, r.tris_out, r.qerr, r.refused)
+}
+
+@ mesh_simplify_opts (m *%Mesh, tags *%Vec<s32>, o %SimpOpts) %SimpReport {
+  $~ r %SimpReport
+  r.tris_in = m.nt
+  r.tris_out = m.nt
+  ? m.nt <= o.target {
+    ^ r
+  }
+  $~ tagged b
+  ? *u8(tags) != *u8(0) {
+    tagged = (tags.n == m.nt)
+  }
+  $~ s %Simp
+  simp_init(&s, m, tags, tagged, o)
+  simp_run(&s)
+  r.collapses = s.collapses
+  r.refused = s.refused
+  r.qerr = \sqrt(s.emax2)
+  simp_compact(&s, m, tags, tagged)
+  r.tris_out = m.nt
+  simp_free(&s)
+  ^ r
+}
+
+@ mesh_simplify (m *%Mesh, target s64) %SimpReport {
+  $~ none %Vec<s32>
+  ^ mesh_simplify_opts(m, &none, simp_opts(target))
+}
+
+; ---- normals -----------------------------------------------------------------
+
+; do triangles t and u share an edge through v? (both contain v; they share one more vertex)
+@ simp_nadj (m *%Mesh, t s64, u s64, v s64) b {
+  * k 0 3 {
+    $ x s64 = s64(m.t[(3 * t) + k])
+    ? x != v {
+      * j 0 3 {
+        ? s64(m.t[(3 * u) + j]) == x {
+          ^ 1 == 1
+        }
+      }
+    }
+  }
+  ^ 1 == 0
+}
+
+; A normal per corner. Triangles around a vertex that are joined through an edge whose dihedral
+; is under angle_deg share one normal (the area-weighted sum); the others keep their own.
+@ mesh_normals (m *%Mesh, angle_deg f64) %Vec<f32> {
+  $ nt s64 = m.nt
+  $ nv s64 = m.nv
+  $ cosg f64 = cos((angle_deg * M_PI) / 180.0)
+
+  ; unit and area-weighted normals of each triangle
+  $ cr *f64 = simp_zf(nt * 3)
+  $ un *f64 = simp_zf(nt * 3)
+  * t 0 nt {
+    $ o3 s64 = 3 * t
+    $ ia s64 = s64(m.t[o3])
+    $ ib s64 = s64(m.t[o3 + 1])
+    $ ic s64 = s64(m.t[o3 + 2])
+    $ ux f64 = f64(m.v[(3 * ib)]) - f64(m.v[(3 * ia)])
+    $ uy f64 = f64(m.v[(3 * ib) + 1]) - f64(m.v[(3 * ia) + 1])
+    $ uz f64 = f64(m.v[(3 * ib) + 2]) - f64(m.v[(3 * ia) + 2])
+    $ wx f64 = f64(m.v[(3 * ic)]) - f64(m.v[(3 * ia)])
+    $ wy f64 = f64(m.v[(3 * ic) + 1]) - f64(m.v[(3 * ia) + 1])
+    $ wz f64 = f64(m.v[(3 * ic) + 2]) - f64(m.v[(3 * ia) + 2])
+    $ nx f64 = (uy * wz) - (uz * wy)
+    $ ny f64 = (uz * wx) - (ux * wz)
+    $ nz f64 = (ux * wy) - (uy * wx)
+    cr[o3] = nx
+    cr[o3 + 1] = ny
+    cr[o3 + 2] = nz
+    $ len f64 = \sqrt((nx * nx) + (ny * ny) + (nz * nz))
+    ? len > 0.0 {
+      un[o3] = nx / len
+      un[o3 + 1] = ny / len
+      un[o3 + 2] = nz / len
+    }
+  }
+
+  ; the triangles around each vertex (a ring per vertex, in one array)
+  $ off *s64 = simp_zi(nv + 1)
+  $ fp *s64 = simp_zi(nv + 1)
+  $ list *s64 = simp_zi(nt * 3)
+  * i 0 (nt * 3) {
+    $ vv s64 = s64(m.t[i])
+    off[vv + 1] += 1
+  }
+  * v 0 nv {
+    off[v + 1] += off[v]
+  }
+  * v 0 (nv + 1) {
+    fp[v] = off[v]
+  }
+  * i 0 (nt * 3) {
+    $ vi s64 = s64(m.t[i])
+    list[fp[vi]] = i / 3
+    fp[vi] += 1
+  }
+  $~ maxdeg s64 = 1
+  * v 0 nv {
+    ? (off[v + 1] - off[v]) > maxdeg {
+      maxdeg = off[v + 1] - off[v]
+    }
+  }
+  $ comp *s64 = simp_zi(maxdeg)
+  $ que *s64 = simp_zi(maxdeg)
+  $ sx *f64 = simp_zf(maxdeg)
+  $ sy *f64 = simp_zf(maxdeg)
+  $ sz *f64 = simp_zf(maxdeg)
+  $ nb *f64 = simp_zf(nt * 9)
+
+  * v 0 nv {
+    $ d s64 = off[v + 1] - off[v]
+    ? d == 0 {
+      *>
+    }
+    $ base s64 = off[v]
+    * i 0 d {
+      comp[i] = -1
+    }
+    $~ nc s64 = 0
+    * i 0 d {
+      ? comp[i] < 0 {
+        comp[i] = nc
+        $~ qh s64 = 0
+        $~ qn s64 = 1
+        que[0] = i
+        * qh < qn {
+          $ u s64 = que[qh]
+          qh += 1
+          $ tu s64 = list[base + u]
+          * w 0 d {
+            ? comp[w] < 0 {
+              $ tw s64 = list[base + w]
+              ? simp_nadj(m, tu, tw, v) && (((un[3 * tu] * un[3 * tw]) + (un[(3 * tu) + 1] * un[(3 * tw) + 1]) + (un[(3 * tu) + 2] * un[(3 * tw) + 2])) > cosg) {
+                comp[w] = nc
+                que[qn] = w
+                qn += 1
+              }
+            }
+          }
+        }
+        nc += 1
+      }
+    }
+    * c 0 nc {
+      sx[c] = 0.0
+      sy[c] = 0.0
+      sz[c] = 0.0
+    }
+    * i 0 d {
+      $ t s64 = list[base + i]
+      $ c s64 = comp[i]
+      sx[c] += cr[3 * t]
+      sy[c] += cr[(3 * t) + 1]
+      sz[c] += cr[(3 * t) + 2]
+    }
+    * i 0 d {
+      $ t2 s64 = list[base + i]
+      $ c2 s64 = comp[i]
+      $ len f64 = \sqrt((sx[c2] * sx[c2]) + (sy[c2] * sy[c2]) + (sz[c2] * sz[c2]))
+      $~ k s64 = 0
+      * k < 3 {
+        ? s64(m.t[(3 * t2) + k]) == v {
+          *<
+        }
+        k += 1
+      }
+      ? len > 0.0 {
+        nb[(9 * t2) + (3 * k)] = sx[c2] / len
+        nb[(9 * t2) + (3 * k) + 1] = sy[c2] / len
+        nb[(9 * t2) + (3 * k) + 2] = sz[c2] / len
+      }
+    }
+  }
+
+  $~ out %Vec<f32>
+  vreserve(&out, nt * 9)
+  * i 0 (nt * 9) {
+    vpush(&out, f32(nb[i]))
+  }
+  del(*u8(cr))
+  del(*u8(un))
+  del(*u8(off))
+  del(*u8(fp))
+  del(*u8(list))
+  del(*u8(comp))
+  del(*u8(que))
+  del(*u8(sx))
+  del(*u8(sy))
+  del(*u8(sz))
+  del(*u8(nb))
+  ^ out
+}
+

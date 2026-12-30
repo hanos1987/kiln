@@ -1,0 +1,27 @@
+#!/bin/sh
+# Starts Kiln. The first run builds the kiln command from src/kiln.vibe with the Vibe compiler.
+set -eu
+self=$(readlink -f -- "$0")
+home=${self%/*}
+
+if [ -n "${KILN_VIBEC:-}" ]; then
+    vibec=$KILN_VIBEC
+elif [ -x "$home/../vibe/vibec" ]; then
+    vibec=$(readlink -f -- "$home/../vibe/vibec")
+elif command -v vibec >/dev/null 2>&1; then
+    vibec=$(command -v vibec)
+else
+    echo "kiln: cannot find the Vibe compiler." >&2
+    echo "Put the vibe folder next to the kiln folder:" >&2
+    echo "  git clone https://github.com/hanos1987/vibe" >&2
+    echo "or set KILN_VIBEC to the path of vibec." >&2
+    exit 2
+fi
+
+if [ ! -x "$home/bin/kiln" ] || [ "$home/src/kiln.vibe" -nt "$home/bin/kiln" ]; then
+    mkdir -p -- "$home/bin"
+    "$vibec" "$home/src/kiln.vibe" -o "$home/bin/kiln.new.$$"
+    mv -f -- "$home/bin/kiln.new.$$" "$home/bin/kiln"
+fi
+
+KILN_HOME=$home KILN_VIBEC=$vibec exec "$home/bin/kiln" "$@"

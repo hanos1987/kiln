@@ -1,0 +1,557 @@
+; shapes.vibe: shapes made straight as closed meshes, with few triangles.
+;
+;   mesh_rbox(w, d, h, r, seg)                 a box with rounded edges and corners
+;   mesh_lathe(pts, n, seg)                    a profile of (r, z) pairs spun round Z
+;   mesh_tube(pts, n, rad, seg, smooth)        a round tube along (x, y, z) points, rounded ends
+;   mesh_tube_flat(pts, n, rad, seg, smooth)   the same with flat ends
+;   mesh_torus(big, r, seg, sides)             a ring lying flat
+;   mesh_cone(r0, r1, h, seg)                  a cone, or a cone with its top cut off
+;   mesh_ball(rx, ry, rz, seg)                 a ball or an egg
+;   mesh_loft(pts, n, rows)                    rows of n (x, y, z) points joined into a solid
+;   mesh_copy(&m) mesh_mirror_x(&m)            a copy; a mirror image across x = 0
+;
+; Millimeters, +Z up, triangles counter-clockwise seen from outside. The shapes sit on the floor
+; (lowest point z = 0), centered in X and Y, except the tubes and the loft, which stay where their
+; points are. seg is the number of sides round the shape. For a straight-sided outline use
+; mesh_extrude in mesh.vibe.
+
+<<"mesh.vibe"
+<<"heap.vibe"
+<<"math.vibe"
+
+; ---- skins: rings of points joined into a surface ---------------------------
+
+; one ring: point j is c + u cos(a) + v sin(a), with a = 360 j / seg degrees. A pole is one point.
+%ShpRing { cx f64, cy f64, cz f64, ux f64, uy f64, uz f64, vx f64, vy f64, vz f64, pole b }
+
+; a flat ring of radius r round Z at height z
+@ shp_ring_z (r f64, z f64) %ShpRing {
+  ^ %ShpRing{ cx: 0.0, cy: 0.0, cz: z, ux: r, uy: 0.0, uz: 0.0, vx: 0.0, vy: r, vz: 0.0, pole: r <= 1.0e-6 }
+}
+
+; at least lo sides
+@ shp_atleast (n s64, lo s64) s64 {
+  ? n < lo {
+    ^ lo
+  }
+  ^ n
+}
+
+; Join rings, in order, into a mesh with seg sides. closed joins the last ring to the first; if not,
+; an end ring that is not a pole gets a flat cap.
+@ shp_skin (rings *%Vec<%ShpRing>, seg s64, closed b) %Mesh {
+  $~ m = mesh_new()
+  $ n s64 = rings.n
+  $~ at %Vec<s64> = vnew()
+  * i 0 n {
+    $ g %ShpRing = rings.p[i]
+    at.vpush(m.nv)
+    ? g.pole {
+      mesh_addv(&m, f32(g.cx), f32(g.cy), f32(g.cz))
+    } : {
+      * j 0 seg {
+        $ a f64 = ((M_TAU * f64(j)) / f64(seg))
+        $ c f64 = cos(a)
+        $ s f64 = sin(a)
+        mesh_addv(&m, f32((g.cx + (g.ux * c)) + (g.vx * s)), f32((g.cy + (g.uy * c)) + (g.vy * s)), f32((g.cz + (g.uz * c)) + (g.vz * s)))
+      }
+    }
+  }
+  $~ last s64 = (n - 1)
+  ? closed {
+    last = n
+  }
+  * i 0 last {
+    $ i2 s64 = ((i + 1) % n)
+    $ pa b = rings.p[i].pole
+    $ pb b = rings.p[i2].pole
+    * j 0 seg {
+      $ j2 s64 = ((j + 1) % seg)
+      ? !pa {
+        ? pb {
+          mesh_addt(&m, at.p[i] + j, at.p[i] + j2, at.p[i2])
+        } : {
+          mesh_addt(&m, at.p[i] + j, at.p[i] + j2, at.p[i2] + j2)
+        }
+      }
+      ? !pb {
+        ? pa {
+          mesh_addt(&m, at.p[i], at.p[i2] + j2, at.p[i2] + j)
+        } : {
+          mesh_addt(&m, at.p[i] + j, at.p[i2] + j2, at.p[i2] + j)
+        }
+      }
+    }
+  }
+  ? !closed {
+    ? !rings.p[0].pole {
+      shp_cap(&m, at.p[0], seg, 1)
+    }
+    ? !rings.p[n - 1].pole {
+      shp_cap(&m, at.p[n - 1], seg, 0)
+    }
+  }
+  vfree(&at)
+  ^ m
+}
+
+; close the ring of n vertices that starts at vertex a, with a fan from its middle. down turns the fan over.
+@ shp_cap (m *%Mesh, a s64, n s64, down b) v {
+  $~ x f64 = 0.0
+  $~ y f64 = 0.0
+  $~ z f64 = 0.0
+  * j 0 n {
+    x += f64(m.v[(a + j) * 3])
+    y += f64(m.v[((a + j) * 3) + 1])
+    z += f64(m.v[((a + j) * 3) + 2])
+  }
+  $ c s64 = mesh_addv(m, f32(x / f64(n)), f32(y / f64(n)), f32(z / f64(n)))
+  * j 0 n {
+    $ j2 s64 = ((j + 1) % n)
+    ? down {
+      mesh_addt(m, c, a + j2, a + j)
+    } : {
+      mesh_addt(m, c, a + j, a + j2)
+    }
+  }
+}
+
+; turn an inside-out mesh the right way round
+@ shp_outward (m *%Mesh) v {
+  $~ vol f64 = 0.0
+  * k 0 m.nt {
+    $ a s64 = (s64(m.t[k * 3]) * 3)
+    $ b s64 = (s64(m.t[(k * 3) + 1]) * 3)
+    $ d s64 = (s64(m.t[(k * 3) + 2]) * 3)
+    $ cx f64 = ((f64(m.v[b + 1]) * f64(m.v[d + 2])) - (f64(m.v[b + 2]) * f64(m.v[d + 1])))
+    $ cy f64 = ((f64(m.v[b + 2]) * f64(m.v[d])) - (f64(m.v[b]) * f64(m.v[d + 2])))
+    $ cz f64 = ((f64(m.v[b]) * f64(m.v[d + 1])) - (f64(m.v[b + 1]) * f64(m.v[d])))
+    vol += (((f64(m.v[a]) * cx) + (f64(m.v[a + 1]) * cy)) + (f64(m.v[a + 2]) * cz))
+  }
+  ? vol < 0.0 {
+    * k 0 m.nt {
+      $ t u32 = m.t[(k * 3) + 1]
+      m.t[(k * 3) + 1] = m.t[(k * 3) + 2]
+      m.t[(k * 3) + 2] = t
+    }
+  }
+}
+
+; move the mesh up or down so that its lowest point is on z = 0
+@ shp_floor (m *%Mesh) v {
+  $ b %Bbox = mesh_bounds(m)
+  mesh_move(m, 0.0, 0.0, f32(0.0 - b.z0))
+}
+
+; ---- round shapes -----------------------------------------------------------
+
+; A profile of n (r, z) pairs, r0, z0, r1, z1, ..., spun round Z. Give the points from bottom to top
+; along the outside. An end with r = 0 closes to a point; any other end gets a flat cap. For a cup,
+; start at the axis, go out and up the outside, over the rim, and down the inside to the axis. When the
+; last point is the same as the first, the profile is a loop and makes a ring. The result is moved
+; to sit on the floor.
+@ mesh_lathe (pts *f32, n s64, seg0 s64) %Mesh {
+  $ seg s64 = shp_atleast(seg0, 3)
+  $~ rings %Vec<%ShpRing> = vnew()
+  $ ends f64 = (fabs(f64(pts[0]) - f64(pts[(n - 1) * 2])) + fabs(f64(pts[1]) - f64(pts[((n - 1) * 2) + 1])))
+  $ closed b = (n > 3) && (ends < 1.0e-6) && (pts[0] > 0.0)
+  $~ use s64 = n
+  ? closed {
+    use = (n - 1)
+  }
+  * i 0 use {
+    $ r f64 = fmax(f64(pts[i * 2]), 0.0)
+    $ z f64 = f64(pts[(i * 2) + 1])
+    $~ same b = 0
+    ? rings.n > 0 {
+      $ q %ShpRing = rings.p[rings.n - 1]
+      same = (fabs(q.ux - r) + fabs(q.cz - z)) < 1.0e-6
+    }
+    ? !same {
+      rings.vpush(shp_ring_z(r, z))
+    }
+  }
+  ? rings.n < 2 {
+    \eprint("mesh_lathe: the profile needs at least two different points\n")
+    ex(1)
+  }
+  $~ m %Mesh = shp_skin(&rings, seg, closed)
+  vfree(&rings)
+  shp_outward(&m)
+  shp_floor(&m)
+  ^ m
+}
+
+; a ring lying on the floor: big from the axis to the middle of the tube, r the tube's radius,
+; seg steps round the ring and sides round the tube
+@ mesh_torus (big f32, r f32, seg s64, sides0 s64) %Mesh {
+  $ sides s64 = shp_atleast(sides0, 3)
+  $~ rings %Vec<%ShpRing> = vnew()
+  * i 0 sides {
+    $ a f64 = (((M_TAU * f64(i)) / f64(sides)) - (M_PI / 2.0))
+    rings.vpush(shp_ring_z(f64(big) + (f64(r) * cos(a)), f64(r) * (1.0 + sin(a))))
+  }
+  $~ m %Mesh = shp_skin(&rings, shp_atleast(seg, 3), 1)
+  vfree(&rings)
+  shp_floor(&m)
+  ^ m
+}
+
+; a cone: radius r0 at the bottom, r1 at the top, height h. Either radius may be 0 for a point.
+@ mesh_cone (r0 f32, r1 f32, h f32, seg s64) %Mesh {
+  $~ rings %Vec<%ShpRing> = vnew()
+  rings.vpush(shp_ring_z(f64(r0), 0.0))
+  rings.vpush(shp_ring_z(f64(r1), f64(h)))
+  $~ m %Mesh = shp_skin(&rings, shp_atleast(seg, 3), 0)
+  vfree(&rings)
+  ^ m
+}
+
+; a ball on the floor with half-sizes rx, ry, rz: all the same for a round ball. seg sides round, and
+; half as many from bottom to top.
+@ mesh_ball (rx f32, ry f32, rz f32, seg0 s64) %Mesh {
+  $ seg s64 = shp_atleast(seg0, 3)
+  $ rows s64 = shp_atleast(seg / 2, 2)
+  $~ rings %Vec<%ShpRing> = vnew()
+  rings.vpush(shp_ring_z(0.0, 0.0))
+  * i 1 rows {
+    $ a f64 = ((M_PI * f64(i)) / f64(rows))
+    rings.vpush(shp_ring_z(sin(a), 1.0 - cos(a)))
+  }
+  rings.vpush(shp_ring_z(0.0, 2.0))
+  $~ m %Mesh = shp_skin(&rings, seg, 0)
+  vfree(&rings)
+  mesh_scale(&m, rx, ry, rz)
+  ^ m
+}
+
+; ---- rounded box ------------------------------------------------------------
+
+; a box with full sizes w, d, h, its edges and corners rounded by r (at most half the smallest side),
+; with seg steps round each quarter turn. seg 1 gives a plain bevel, r 0 a plain box.
+@ mesh_rbox (w f32, d f32, h f32, r0 f32, seg0 s64) %Mesh {
+  $ half f64 = (0.5 * fmin(f64(w), fmin(f64(d), f64(h))))
+  $ r f64 = fmin(f64(r0), half)
+  ? r <= 1.0e-6 {
+    ^ mesh_box(w, d, h)
+  }
+  $ seg s64 = shp_atleast(seg0, 1)
+  $ side s64 = (seg + 1)
+  $ n s64 = (4 * side)
+  $ x f64 = ((0.5 * f64(w)) - r)
+  $ y f64 = ((0.5 * f64(d)) - r)
+  $~ m = mesh_new()
+  ; rows from bottom to top, each a loop of n points: seg + 1 round each of the four corners. In the
+  ; first and last rows the points of a corner are one vertex.
+  $~ at %Vec<s64> = vnew()
+  $ rows s64 = (2 * side)
+  * i 0 rows {
+    $~ up f64 = (((M_PI * f64(i)) / f64(2 * seg)) - (M_PI / 2.0))
+    $~ cz f64 = r
+    ? i > seg {
+      up = ((M_PI * f64(i - side)) / f64(2 * seg))
+      cz = (f64(h) - r)
+    }
+    $ flat b = (i == 0) || (i == (rows - 1))
+    $ rr f64 = (r * cos(up))
+    $ z f64 = (cz + (r * sin(up)))
+    * c 0 4 {
+      $~ sx f64 = x
+      $~ sy f64 = y
+      ? (c == 1) || (c == 2) {
+        sx = 0.0 - x
+      }
+      ? c > 1 {
+        sy = 0.0 - y
+      }
+      $~ v0 s64 = 0
+      * j 0 side {
+        ? flat {
+          ? j == 0 {
+            v0 = mesh_addv(&m, f32(sx), f32(sy), f32(z))
+          }
+          at.vpush(v0)
+        } : {
+          $ a f64 = ((M_PI / 2.0) * (f64(c) + (f64(j) / f64(seg))))
+          at.vpush(mesh_addv(&m, f32(sx + (rr * cos(a))), f32(sy + (rr * sin(a))), f32(z)))
+        }
+      }
+    }
+  }
+  * i 0 (rows - 1) {
+    * j 0 n {
+      $ j2 s64 = ((j + 1) % n)
+      $ a s64 = at.p[(i * n) + j]
+      $ b s64 = at.p[(i * n) + j2]
+      $ c s64 = at.p[((i + 1) * n) + j2]
+      $ e s64 = at.p[((i + 1) * n) + j]
+      ? a != b {
+        mesh_addt(&m, a, b, c)
+      }
+      ? c != e {
+        mesh_addt(&m, a, c, e)
+      }
+    }
+  }
+  $ top s64 = ((rows - 1) * n)
+  mesh_addt(&m, at.p[0], at.p[2 * side], at.p[side])
+  mesh_addt(&m, at.p[0], at.p[3 * side], at.p[2 * side])
+  mesh_addt(&m, at.p[top], at.p[top + side], at.p[top + (2 * side)])
+  mesh_addt(&m, at.p[top], at.p[top + (2 * side)], at.p[top + (3 * side)])
+  vfree(&at)
+  ; fully rounded: corners now touch, so make each pair of points one
+  ? r >= (half - 1.0e-4) {
+    mesh_weld(&m, 0.0005)
+  }
+  ^ m
+}
+
+; ---- tubes ------------------------------------------------------------------
+
+; a point of a tube's path, with the radius there
+%ShpPt { x f64, y f64, z f64, r f64 }
+
+@ shp_len (x f64, y f64, z f64) f64 {
+  ^ \sqrt(((x * x) + (y * y)) + (z * z))
+}
+
+@ shp_gap (a *%ShpPt, b *%ShpPt) f64 {
+  ^ shp_len(b.x - a.x, b.y - a.y, b.z - a.z)
+}
+
+; the slope of one value at a point, from the points before (a) and after (c), da and dc mm away
+@ shp_slope (a f64, b f64, c f64, da f64, dc f64) f64 {
+  ^ ((((b - a) / da) * dc) + (((c - b) / dc) * da)) / (da + dc)
+}
+
+; a smooth step from a to b over d mm, with slopes sa and sb, t from 0 to 1
+@ shp_curve (a f64, b f64, sa f64, sb f64, d f64, t f64) f64 {
+  $ t2 f64 = (t * t)
+  $ t3 f64 = (t2 * t)
+  $ ha f64 = (((2.0 * t3) - (3.0 * t2)) + 1.0)
+  $ hb f64 = ((3.0 * t2) - (2.0 * t3))
+  $ ka f64 = ((t3 - (2.0 * t2)) + t)
+  $ kb f64 = (t3 - t2)
+  ^ ((ha * a) + (hb * b)) + (d * ((ka * sa) + (kb * sb)))
+}
+
+; the slope of the path at point i, all four values (r too)
+@ shp_path_slope (p *%Vec<%ShpPt>, i s64) %ShpPt {
+  $ n s64 = p.n
+  ? (i > 0) && (i < (n - 1)) {
+    $ a %ShpPt = p.p[i - 1]
+    $ b %ShpPt = p.p[i]
+    $ c %ShpPt = p.p[i + 1]
+    $ da f64 = shp_gap(&a, &b)
+    $ dc f64 = shp_gap(&b, &c)
+    ^ %ShpPt{ x: shp_slope(a.x, b.x, c.x, da, dc), y: shp_slope(a.y, b.y, c.y, da, dc), z: shp_slope(a.z, b.z, c.z, da, dc), r: shp_slope(a.r, b.r, c.r, da, dc) }
+  }
+  ; an end carries on the bend of its neighbor
+  $~ e s64 = 0
+  $~ q s64 = 1
+  ? i > 0 {
+    e = n - 2
+    q = n - 2
+  }
+  $ a %ShpPt = p.p[e]
+  $ b %ShpPt = p.p[e + 1]
+  $ d f64 = shp_gap(&a, &b)
+  $~ s %ShpPt = %ShpPt{ x: (b.x - a.x) / d, y: (b.y - a.y) / d, z: (b.z - a.z) / d, r: (b.r - a.r) / d }
+  ? n > 2 {
+    $ t %ShpPt = shp_path_slope(p, q)
+    s = %ShpPt{ x: (1.5 * s.x) - (0.5 * t.x), y: (1.5 * s.y) - (0.5 * t.y), z: (1.5 * s.z) - (0.5 * t.z), r: s.r }
+  }
+  ^ s
+}
+
+; A round tube of seg sides through n points (x0, y0, z0, x1, ...), with a radius for each point in
+; rad. smooth is the number of steps of a smooth curve between two points (0: straight lines with
+; mitred corners). The ends are round and reach one radius past the end points; an end with radius 0
+; closes to a point. The tube stays where its points are.
+@ mesh_tube (pts *f32, n s64, rad *f32, seg s64, smooth s64) %Mesh {
+  ^ shp_tube(pts, n, rad, seg, smooth, 1)
+}
+
+; mesh_tube with flat ends that stop at the end points
+@ mesh_tube_flat (pts *f32, n s64, rad *f32, seg s64, smooth s64) %Mesh {
+  ^ shp_tube(pts, n, rad, seg, smooth, 0)
+}
+
+@ shp_tube (pts *f32, n s64, rad *f32, seg0 s64, smooth s64, round b) %Mesh {
+  $ seg s64 = shp_atleast(seg0, 3)
+  ; the points, without repeats
+  $~ key %Vec<%ShpPt> = vnew()
+  * i 0 n {
+    $~ p %ShpPt = %ShpPt{ x: f64(pts[i * 3]), y: f64(pts[(i * 3) + 1]), z: f64(pts[(i * 3) + 2]), r: fmax(f64(rad[i]), 0.0) }
+    $~ same b = 0
+    ? key.n > 0 {
+      same = shp_gap(&key.p[key.n - 1], &p) < 1.0e-5
+    }
+    ? !same {
+      key.vpush(p)
+    }
+  }
+  ? key.n < 2 {
+    \eprint("mesh_tube: the path needs at least two different points\n")
+    ex(1)
+  }
+  $~ path %Vec<%ShpPt> = vnew()
+  ? smooth < 2 {
+    * i 0 key.n {
+      path.vpush(key.p[i])
+    }
+  } : {
+    * i 0 (key.n - 1) {
+      $ a %ShpPt = key.p[i]
+      $ b %ShpPt = key.p[i + 1]
+      $ d f64 = shp_gap(&a, &b)
+      $ sa %ShpPt = shp_path_slope(&key, i)
+      $ sb %ShpPt = shp_path_slope(&key, i + 1)
+      * k 0 smooth {
+        $ t f64 = (f64(k) / f64(smooth))
+        $ r f64 = fmax(fmin(shp_curve(a.r, b.r, sa.r, sb.r, d, t), fmax(a.r, b.r)), fmin(a.r, b.r))
+        path.vpush(%ShpPt{ x: shp_curve(a.x, b.x, sa.x, sb.x, d, t), y: shp_curve(a.y, b.y, sa.y, sb.y, d, t), z: shp_curve(a.z, b.z, sa.z, sb.z, d, t), r: r })
+      }
+    }
+    path.vpush(key.p[key.n - 1])
+  }
+  $~ rings %Vec<%ShpRing> = vnew()
+  $~ dx f64 = 0.0
+  $~ dy f64 = 0.0
+  $~ dz f64 = 0.0
+  $~ ux f64 = 0.0
+  $~ uy f64 = 0.0
+  $~ uz f64 = 0.0
+  $ last s64 = (path.n - 1)
+  * i 0 (last + 1) {
+    $ p %ShpPt = path.p[i]
+    ; the direction of the piece after this point (at the end: the piece before)
+    $~ ex f64 = dx
+    $~ ey f64 = dy
+    $~ ez f64 = dz
+    ? i < last {
+      $ q %ShpPt = path.p[i + 1]
+      $ l f64 = fmax(shp_len(q.x - p.x, q.y - p.y, q.z - p.z), 1.0e-9)
+      ex = (q.x - p.x) / l
+      ey = (q.y - p.y) / l
+      ez = (q.z - p.z) / l
+    }
+    ? i == 0 {
+      dx = ex
+      dy = ey
+      dz = ez
+      ; any side direction square to the path: the axis least along it, straightened
+      ? (fabs(dz) <= fabs(dx)) && (fabs(dz) <= fabs(dy)) {
+        uz = 1.0
+      } : ? fabs(dy) <= fabs(dx) {
+        uy = 1.0
+      } : {
+        ux = 1.0
+      }
+      $ k f64 = (((ux * dx) + (uy * dy)) + (uz * dz))
+      ux -= (k * dx)
+      uy -= (k * dy)
+      uz -= (k * dz)
+      $ l f64 = shp_len(ux, uy, uz)
+      ux = ux / l
+      uy = uy / l
+      uz = uz / l
+    }
+    $ vx f64 = ((dy * uz) - (dz * uy))
+    $ vy f64 = ((dz * ux) - (dx * uz))
+    $ vz f64 = ((dx * uy) - (dy * ux))
+    ; the ring lies in the plane half way between the two directions, so both pieces keep their width
+    $ turn f64 = fmax(((dx * ex) + (dy * ey)) + (dz * ez), -0.8)
+    $ bx f64 = (dx + ex)
+    $ by f64 = (dy + ey)
+    $ bz f64 = (dz + ez)
+    $ ku f64 = ((((ux * bx) + (uy * by)) + (uz * bz)) / (1.0 + turn))
+    $ kv f64 = ((((vx * bx) + (vy * by)) + (vz * bz)) / (1.0 + turn))
+    ? (i == 0) && round && (p.r > 1.0e-6) {
+      shp_dome(&rings, &p, dx, dy, dz, ux, uy, uz, vx, vy, vz, seg, 1)
+    }
+    rings.vpush(%ShpRing{ cx: p.x, cy: p.y, cz: p.z,
+      ux: p.r * (ux - (ku * dx)), uy: p.r * (uy - (ku * dy)), uz: p.r * (uz - (ku * dz)),
+      vx: p.r * (vx - (kv * dx)), vy: p.r * (vy - (kv * dy)), vz: p.r * (vz - (kv * dz)), pole: p.r <= 1.0e-6 })
+    ? (i == last) && round && (p.r > 1.0e-6) {
+      shp_dome(&rings, &p, dx, dy, dz, ux, uy, uz, vx, vy, vz, seg, 0)
+    }
+    ; carry the side direction round the turn, with no twist
+    ux -= (ku * bx)
+    uy -= (ku * by)
+    uz -= (ku * bz)
+    dx = ex
+    dy = ey
+    dz = ez
+    $ along f64 = (((ux * dx) + (uy * dy)) + (uz * dz))
+    ux -= (along * dx)
+    uy -= (along * dy)
+    uz -= (along * dz)
+    $ ul f64 = fmax(shp_len(ux, uy, uz), 1.0e-9)
+    ux = ux / ul
+    uy = uy / ul
+    uz = uz / ul
+  }
+  $~ m %Mesh = shp_skin(&rings, seg, 0)
+  vfree(&rings)
+  vfree(&path)
+  vfree(&key)
+  ^ m
+}
+
+; the rings of a round end at p, from the tip inwards (start) or outwards to the tip
+@ shp_dome (rings *%Vec<%ShpRing>, p *%ShpPt, dx f64, dy f64, dz f64, ux f64, uy f64, uz f64, vx f64, vy f64, vz f64, seg s64, start b) v {
+  $ rows s64 = shp_atleast(seg / 4, 2)
+  * k 0 rows {
+    $~ a f64 = ((M_PI / 2.0) * (f64(rows - k) / f64(rows)))
+    $~ out f64 = (0.0 - (p.r * sin(a)))
+    ? !start {
+      a = ((M_PI / 2.0) * (f64(k + 1) / f64(rows)))
+      out = (p.r * sin(a))
+    }
+    $ tip b = (start && (k == 0)) || ((!start) && (k == (rows - 1)))
+    $ r f64 = (p.r * cos(a))
+    rings.vpush(%ShpRing{ cx: p.x + (out * dx), cy: p.y + (out * dy), cz: p.z + (out * dz),
+      ux: r * ux, uy: r * uy, uz: r * uz, vx: r * vx, vy: r * vy, vz: r * vz, pole: tip })
+  }
+}
+
+; ---- lofts, copies ----------------------------------------------------------
+
+; rows loops of n (x, y, z) points each, joined in order, with a flat cap on both ends. Every loop goes round the
+; same way and starts on the same side. A cap is a fan from the middle of its loop, so an end loop
+; may be hollowed a little but not twisted back on itself. The mesh stays where its points are.
+@ mesh_loft (pts *f32, n s64, rows s64) %Mesh {
+  ? (n < 3) || (rows < 2) {
+    \eprint("mesh_loft: needs at least 3 points in a loop and 2 loops, not {} and {}\n", n, rows)
+    ex(1)
+  }
+  $~ m = mesh_new()
+  * i 0 (n * rows) {
+    mesh_addv(&m, pts[i * 3], pts[(i * 3) + 1], pts[(i * 3) + 2])
+  }
+  * i 0 (rows - 1) {
+    * j 0 n {
+      $ j2 s64 = ((j + 1) % n)
+      $ a s64 = (i * n)
+      mesh_addt(&m, a + j, a + j2, (a + n) + j2)
+      mesh_addt(&m, a + j, (a + n) + j2, (a + n) + j)
+    }
+  }
+  shp_cap(&m, 0, n, 1)
+  shp_cap(&m, (rows - 1) * n, n, 0)
+  shp_outward(&m)
+  ^ m
+}
+
+; a separate copy of m
+@ mesh_copy (m *%Mesh) %Mesh {
+  $~ c = mesh_new()
+  mesh_append(&c, m)
+  ^ c
+}
+
+; mirror m across x = 0, in place: what was at +x is now at -x. The outside stays outside.
+@ mesh_mirror_x (m *%Mesh) v {
+  mesh_scale(m, -1.0, 1.0, 1.0)
+}

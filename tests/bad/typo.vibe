@@ -1,0 +1,6 @@
+<<"kiln.vibe"
+
+@ model (k *%Kiln) v {
+  $ red s64 = k.pant(0xC8412E, 0.4)
+  k.part("block", mesh_box(60.0, 40.0, 30.0), red)
+}

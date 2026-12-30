@@ -1,0 +1,132 @@
+<<"kiln.vibe"
+
+; an old hand lantern: aged brass, an iron cage and a burning candle
+
+; brass gone brown, green in the worst places, lit warm wherever it faces the flame
+@ patina (x f64, y f64, z f64) s64 {
+  $ big f64 = noise3(x / 18.0, y / 18.0, z / 14.0, 5)
+  $ small f64 = noise3(x / 5.0, y / 5.0, z / 6.0, 9)
+  $ brown s64 = rgb_mix(0xB8935A, 0x6E5232, 0.45 + (0.55 * big))
+  $ aged s64 = rgb_mix(brown, 0x5F7F6C, fmax(0.0, (0.45 * small) + (0.35 * big)))
+  $ r f64 = sqrt((x * x) + (y * y))
+  ? (r > 41.5) || (z < 24.0) || (z > 158.5) { ^ aged } : { }
+  ^ rgb_mix(0xE8B468, aged, 0.45 + (r / 90.0))
+}
+
+; wax glows warm near the flame and is paler lower down
+@ wax_color (x f64, y f64, z f64) s64 {
+  $ t f64 = fmin(1.0, fmax(0.0, (z - 34.0) / 42.0))
+  ^ rgb_mix(0xDCCBA6, 0xFFC468, t * t)
+}
+
+; the flame is orange at both ends and pale yellow in the middle
+@ flame_color (x f64, y f64, z f64) s64 {
+  ^ rgb_mix(0xFFF3C4, 0xFF9A30, fmin(1.0, fabs(z - 90.0) / 24.0))
+}
+
+; a part spun from a profile, with its lowest point at height z, tinted as old brass
+@ spun (k *%Kiln, name %Str, rz *f32, n s64, z f32, paint s64) s64 {
+  $~ m %Mesh = mesh_lathe(rz, n, 80)
+  mesh_move(&m, 0.0, 0.0, z)
+  $ p s64 = k.part(name, m, paint)
+  k.tint(p, @patina)
+  ^ p
+}
+
+; add a copy of a mesh to a part, at an angle on a circle of radius r
+@ add_at (all *%Mesh, one *%Mesh, deg f64, r f64, z f32) v {
+  $ a f64 = (deg * M_PI) / 180.0
+  $~ m %Mesh = mesh_copy(one)
+  mesh_move(&m, f32(r * cos(a)), f32(r * sin(a)), z)
+  mesh_append(all, &m)
+}
+
+@ model (k *%Kiln) v {
+  $ s *%Sdf = &k.s
+  $ brass s64 = k.metal(0xB8935A, 0.36)
+  $ iron s64 = k.metal(0x4A4B4F, 0.5)
+  ; stepped base with a rounded edge, and a row of beads round it
+  $ base [36]f32 = [0.0, 0.0,  59.0, 0.0,  62.5, 1.2,  64.0, 4.0,  64.0, 8.0,  62.5, 10.8,  59.0, 12.0,  56.5, 12.6,  55.5, 14.0,  55.5, 20.0,  57.5, 21.2,  59.0, 22.0,  59.0, 23.4,  58.0, 24.5,  50.0, 24.5,  41.0, 24.5,  32.0, 24.5,  0.0, 24.5]
+  spun(k, "base", &base[0], 18, 0.0, brass)
+  $ bead %Mesh = mesh_sphere(2.1, 10, 6)
+  $~ beads %Mesh = mesh_new()
+  * i 0 40 { add_at(&beads, &bead, 9.0 * f64(i), 56.0, 14.4) }
+  k.part("beads", beads, brass)
+  ; four turned posts, each ending in a ball above the top plate; set wide so the front is open
+  $ post [34]f32 = [0.0, 0.0,  4.6, 0.0,  5.0, 1.0,  5.0, 4.0,  3.4, 5.5,  2.4, 8.0,  2.2, 57.0,  3.6, 58.5,  3.6, 61.5,  2.2, 63.0,  2.4, 110.0,  3.4, 112.0,  4.6, 114.0,  4.6, 117.0,  2.4, 118.0,  2.4, 127.0,  0.0, 127.0]
+  $ leg %Mesh = mesh_lathe(&post[0], 17, 16)
+  $ knob %Mesh = mesh_sphere(4.2, 20, 12)
+  $ post_deg [5]f64 = [30.0, 150.0, 210.0, 330.0, 390.0]
+  $~ posts %Mesh = mesh_new()
+  $~ knobs %Mesh = mesh_new()
+  * i 0 4 {
+    add_at(&posts, &leg, post_deg[i], 53.0, 24.0)
+    add_at(&knobs, &knob, post_deg[i], 53.0, 147.0)
+  }
+  k.part("posts", posts, iron)
+  k.part("post_balls", knobs, brass)
+  ; the cage: three rings, and two wires that cross in each gap between posts
+  $~ cage %Mesh = mesh_new()
+  $ hoop %Mesh = mesh_torus(53.0, 1.1, 64, 8)
+  * i 0 3 { add_at(&cage, &hoop, 0.0, 0.0, 44.0 + (f32(i) * 38.5)) }
+  $ thick [9]f32 = [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8]
+  * i 0 8 {
+    $~ path [27]f32
+    * j 0 9 {
+      $ t f64 = f64(j) / 8.0
+      $ a f64 = (((post_deg[i / 2] * (1.0 - t)) + (post_deg[(i / 2) + 1] * t)) * M_PI) / 180.0
+      path[j * 3] = f32(53.0 * cos(a))
+      path[(j * 3) + 1] = f32(53.0 * sin(a))
+      path[(j * 3) + 2] = 83.0 + (38.5 * f32(((2.0 * t) - 1.0) * f64(((i % 2) * 2) - 1)))
+    }
+    $ wire %Mesh = mesh_tube(&path[0], 9, &thick[0], 6, 3)
+    mesh_append(&cage, &wire)
+  }
+  k.part("cage", cage, iron)
+  ; the candle stands in a small dish; the drips melt into its side
+  $ dish [16]f32 = [0.0, 0.0,  27.0, 0.0,  31.0, 3.5,  32.0, 7.5,  30.6, 8.0,  29.0, 4.5,  26.0, 2.5,  0.0, 2.5]
+  spun(k, "dish", &dish[0], 8, 23.8, brass)
+  $~ candle s64 = s.sdf_smooth(s.sdf_cylinder(19.0, 52.0), s.sdf_ellipsoid(25.0, 23.0, 3.5), 5.0)
+  $ drip [24]f64 = [252.0, 27.0, 3.4,  280.0, 38.0, 2.6,  306.0, 14.0, 3.8,  338.0, 32.0, 2.9,  20.0, 20.0, 3.3,  75.0, 30.0, 3.4,  130.0, 16.0, 3.0,  205.0, 22.0, 3.5]
+  * i 0 8 {
+    $ x f32 = f32(19.2 * cos((drip[i * 3] * M_PI) / 180.0))
+    $ y f32 = f32(19.2 * sin((drip[i * 3] * M_PI) / 180.0))
+    candle = s.sdf_smooth(candle, s.sdf_rcone(x, y, f32(drip[(i * 3) + 1]), x, y, 50.0, f32(drip[(i * 3) + 2]), 1.5), 1.5)
+  }
+  candle = s.sdf_diff(candle, s.sdf_move(s.sdf_ellipsoid(16.0, 16.0, 6.0), 0.0, 0.0, 47.0))
+  $ stick s64 = k.solid("candle", s.sdf_move(candle, 0.0, 0.0, 25.5), k.paint(0xEBDDB8, 0.4), 0.8, 8000)
+  k.crease(stick, 70.0)
+  k.tint(stick, @wax_color)
+  $ wick [12]f32 = [0.0, 0.0, 68.0,  0.2, 0.0, 77.0,  0.8, 0.0, 82.0,  2.2, 0.0, 86.0]
+  k.part("wick", mesh_tube(&wick[0], 4, &thick[0], 10, 4), k.paint(0x1C1714, 0.9))
+  $ drop [22]f32 = [0.0, 0.0,  3.2, 1.0,  5.8, 4.0,  7.0, 8.0,  6.8, 12.5,  5.6, 17.5,  4.0, 22.5,  2.5, 27.0,  1.3, 31.0,  0.5, 34.0,  0.0, 36.0]
+  k.tint(spun(k, "flame", &drop[0], 11, 80.0, k.glow(0xFFB040, 5.0)), @flame_color)
+  ; top plate, a drum with vent holes, a domed roof with a lip, and a chimney cap
+  $ plate [14]f32 = [36.0, 0.0,  58.5, 0.0,  60.0, 1.5,  60.0, 3.5,  58.5, 5.0,  36.0, 5.0,  36.0, 0.0]
+  spun(k, "top_plate", &plate[0], 7, 139.0, brass)
+  $~ drum s64 = s.sdf_diff(s.sdf_cylinder(43.0, 18.0), s.sdf_move(s.sdf_cylinder(40.0, 30.0), 0.0, 0.0, -5.0))
+  $ hole s64 = s.sdf_move(s.sdf_rotate_x(s.sdf_cylinder(4.0, 60.0), 90.0), 0.0, 0.0, 8.5)
+  * i 0 12 { drum = s.sdf_diff(drum, s.sdf_rotate_z(hole, 15.0 + (30.0 * f64(i)))) }
+  k.tint(k.solid("vents", s.sdf_move(drum, 0.0, 0.0, 143.0), brass, 0.8, 4400), @patina)
+  $ roof [36]f32 = [0.0, 0.0,  46.0, 0.0,  49.0, 0.6,  50.2, 2.2,  49.4, 4.0,  46.0, 5.4,  43.0, 8.0,  39.5, 13.0,  34.5, 18.5,  28.5, 23.0,  22.5, 26.3,  18.5, 28.5,  17.0, 30.5,  18.6, 31.5,  18.6, 34.0,  17.0, 35.0,  9.0, 35.0,  0.0, 35.0]
+  spun(k, "roof", &roof[0], 18, 158.0, brass)
+  $ pillar %Mesh = mesh_cylinder(1.5, 12.0, 12)
+  $~ chimney %Mesh = mesh_cylinder(8.0, 12.0, 24)
+  mesh_move(&chimney, 0.0, 0.0, 192.0)
+  * i 0 8 { add_at(&chimney, &pillar, 22.5 + (45.0 * f64(i)), 13.5, 192.0) }
+  k.part("chimney", chimney, iron)
+  $ cap [28]f32 = [0.0, 0.0,  19.5, 0.0,  20.8, 1.2,  20.0, 2.8,  16.0, 5.5,  10.0, 8.5,  5.0, 10.0,  3.0, 11.5,  3.0, 13.0,  5.0, 15.0,  5.6, 17.5,  4.6, 20.0,  2.5, 21.6,  0.0, 22.0]
+  spun(k, "cap", &cap[0], 14, 203.0, brass)
+  ; handle: an iron bow on a brass rod, with a turned wooden grip
+  $ rod [24]f32 = [-62.5, 0.0, 151.5,  -62.0, 0.0, 151.5,  -60.0, 0.0, 151.5,  -58.5, 0.0, 151.5,  58.5, 0.0, 151.5,  60.0, 0.0, 151.5,  62.0, 0.0, 151.5,  62.5, 0.0, 151.5]
+  $ rod_r [8]f32 = [2.5, 5.0, 5.2, 3.0, 3.0, 5.2, 5.0, 2.5]
+  k.part("pivot", mesh_tube(&rod[0], 8, &rod_r[0], 20, 0), brass)
+  $ bow [39]f32 = [-56.0, 0.0, 147.0,  -57.0, 0.0, 160.0,  -60.0, 0.0, 185.0,  -58.0, 0.0, 212.0,  -47.0, 0.0, 237.0,  -33.0, 0.0, 248.5,  -20.0, 0.0, 251.5,  20.0, 0.0, 251.5,  33.0, 0.0, 248.5,  47.0, 0.0, 237.0,  58.0, 0.0, 212.0,  60.0, 0.0, 185.0,  56.0, 0.0, 147.0]
+  $ bow_r [13]f32 = [3.8, 2.4, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 2.2, 3.8]
+  k.part("handle", mesh_tube(&bow[0], 13, &bow_r[0], 12, 5), iron)
+  $ grip [22]f32 = [0.0, 0.0,  5.0, 0.0,  6.2, 1.2,  6.2, 4.0,  5.0, 6.0,  6.6, 25.0,  5.0, 44.0,  6.2, 46.0,  6.2, 48.8,  5.0, 50.0,  0.0, 50.0]
+  $~ hold %Mesh = mesh_lathe(&grip[0], 11, 32)
+  mesh_rotate_y(&hold, 90.0)
+  mesh_move(&hold, -25.0, 0.0, 251.5)
+  k.part("grip", hold, k.paint(0x4E2A14, 0.4))
+}

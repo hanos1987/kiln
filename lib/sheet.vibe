@@ -1,0 +1,91 @@
+; sheet.vibe: the pictures of a model. One sheet: a large three-quarter view and four small ones
+; (front, right side, back, top), with the size and triangle count written underneath.
+;
+;   scene_new(&k) %RScene                   the model as flat lists for the renderer
+;   sheet_write(&sc, &tree, name, line, path, workers) s64
+;   hero_write(&sc, &tree, path, px, workers) s64      one large three-quarter picture
+
+<<"heap.vibe"
+<<"model.vibe"
+<<"render.vibe"
+<<"canvas.vibe"
+<<"png.vibe"
+
+$$ SHEET_BIG s64 = 720
+$$ SHEET_BAR s64 = 44
+
+@ scene_new (k *%Kiln) %RScene {
+  $~ nt = 0
+  * i 0 k.parts.n {
+    nt += k.parts.p[i].m.nt
+  }
+  $ pos *f32 = *f32(new((nt * 36) + 4))
+  $ nrm *f32 = *f32(new((nt * 36) + 4))
+  $ col *f32 = *f32(new((nt * 36) + 4))
+  $ mat *s32 = *s32(new((nt * 4) + 4))
+  $ mats *%RMat = *%RMat(new((k.parts.n + 1) * #%RMat))
+  $~ at = 0
+  * i 0 k.parts.n {
+    $ p *%Part = &k.parts.p[i]
+    $ q *%Paint = &k.paints.p[p.paint]
+    mats[i] = %RMat{ rough: q.rough, metal: q.metal, glow: q.glow }
+    $ m *%Mesh = &p.m
+    $~ ns %Vec<f32> = mesh_normals(m, p.crease)
+    cp(*u8(nrm + (at * 9)), *u8(ns.p), m.nt * 36)
+    vfree(&ns)
+    * t 0 m.nt {
+      mat[at + t] = s32(i)
+      * c 0 3 {
+        $ v s64 = (s64(m.t[(t * 3) + c]) * 3)
+        $ o s64 = (((at + t) * 9) + (c * 3))
+        pos[o] = m.v[v]
+        pos[o + 1] = m.v[v + 1]
+        pos[o + 2] = m.v[v + 2]
+        kiln_color(k, p, f64(m.v[v]), f64(m.v[v + 1]), f64(m.v[v + 2]), col + o)
+      }
+    }
+    at += m.nt
+  }
+  ^ %RScene{ nt: nt, pos: pos, nrm: nrm, col: col, mat: mat, mats: mats }
+}
+
+; draw one view into the sheet at (x, y), with its name in the corner
+@ sheet_view (cv *%Canvas, sc *%RScene, tr *%RTree, x s64, y s64, px s64, yaw f64, pitch f64, persp b, samples s64, workers s64, name %Str) s64 {
+  $~ v %Canvas = canvas_new(px, px)
+  $ r s64 = render(sc, tr, %RView{ yaw: yaw, pitch: pitch, persp: persp, w: px, h: px, samples: samples, workers: workers, floor: 1, margin: 0.09 }, v.p)
+  canvas_blit(cv, x, y, v.p, px, px)
+  canvas_free(&v)
+  canvas_text(cv, x + 12, y + 12, name, 0x4A4744, 2)
+  ^ r
+}
+
+@ sheet_write (sc *%RScene, tr *%RTree, name %Str, line %Str, path *u8, workers s64) s64 {
+  $ half s64 = (SHEET_BIG / 2)
+  $ w s64 = (SHEET_BIG * 2)
+  $~ cv %Canvas = canvas_new(w, SHEET_BIG + SHEET_BAR)
+  canvas_fill(&cv, 0x2B2927)
+  $~ bad s64 = 0
+  bad = bad | sheet_view(&cv, sc, tr, 0, 0, SHEET_BIG, 35.0, 24.0, 1, 24, workers, "")
+  bad = bad | sheet_view(&cv, sc, tr, SHEET_BIG, 0, half, 0.0, 4.0, 0, 12, workers, "FRONT")
+  bad = bad | sheet_view(&cv, sc, tr, SHEET_BIG + half, 0, half, 90.0, 4.0, 0, 12, workers, "SIDE")
+  bad = bad | sheet_view(&cv, sc, tr, SHEET_BIG, half, half, 180.0, 4.0, 0, 12, workers, "BACK")
+  bad = bad | sheet_view(&cv, sc, tr, SHEET_BIG + half, half, half, 0.0, 89.0, 0, 12, workers, "TOP")
+  canvas_text(&cv, 14, SHEET_BIG + 15, name, 0xF2EDE6, 2)
+  canvas_text(&cv, (w - 14) - canvas_text_w(line, 2), SHEET_BIG + 15, line, 0xC9C2B8, 2)
+  ? bad != 0 {
+    ^ bad
+  }
+  $ r s64 = png_write(path, w, SHEET_BIG + SHEET_BAR, cv.p)
+  canvas_free(&cv)
+  ^ r
+}
+
+@ hero_write (sc *%RScene, tr *%RTree, path *u8, px s64, workers s64) s64 {
+  $~ cv %Canvas = canvas_new(px, px)
+  $~ r s64 = render(sc, tr, %RView{ yaw: 35.0, pitch: 24.0, persp: 1, w: px, h: px, samples: 48, workers: workers, floor: 1, margin: 0.09 }, cv.p)
+  ? r == 0 {
+    r = png_write(path, px, px, cv.p)
+  }
+  canvas_free(&cv)
+  ^ r
+}

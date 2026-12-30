@@ -1,0 +1,1172 @@
+; render.vibe: draws a studio picture of a model on the processor. Include it yourself.
+;
+;   %RScene   the triangles, as flat arrays: 9 numbers a triangle for corners, corner normals and
+;             corner colors (linear light), and the number of its surface kind in mats
+;   %RMat     a surface kind: roughness 0..1, metal 0..1, glow (light given off, 0 for none)
+;   %RView    where to look from and how large the picture is
+;   rtree_new (sc) %RTree         sorts the triangles into a tree of boxes, for quick searching
+;   rtree_free (tr)               gives its memory back
+;   render (sc, tr, vw, out) s64  draws w * h pixels of 8-bit sRGB, 3 bytes each, rows from the top
+;
+; render returns 0 when the picture is done, or a negative number: -1 bad sizes, -2 out of memory,
+; -3 a worker thread stopped early. The same scene and view always give the same bytes.
+;
+; Each pixel is the average of a few rays. Where a ray meets the model it asks how much of the
+; lamp it can see, what light arrives from one random direction, and what it reflects. The light
+; is then smoothed over neighboring pixels of the same surface, apart from the paint's color.
+
+<<"heap.vibe"
+<<"math.vibe"
+<<"parallel.vibe"
+
+%RMat { rough f32, metal f32, glow f32 }
+%RScene { nt s64, pos *f32, nrm *f32, col *f32, mat *s32, mats *%RMat }
+%RView { yaw f64, pitch f64, persp b, w s64, h s64, samples s64, workers s64, floor b, margin f64 }
+
+; nodes: 8 numbers each (low corner, first, high corner, count). count 0 is a branch whose two
+; children sit side by side from first. tris: 12 numbers each (corner, edge, edge) in leaf order
+; mid and r2: a ball round the whole model, its middle and the square of its radius
+%RTree { nodes *f32, nn s64, tris *f32, ids *s32, nt s64, mid f32x4, r2 f32 }
+%RHit { t f32, u f32, v f32, tri s64 }
+
+$$ RT_BINS s64 = 16
+$$ RT_LEAF s64 = 4
+$$ RD_FAR f32 = 1000000000000.0
+$$ RD_MAX_SAMPLES s64 = 256
+$$ RD_CIRCLE s64 = 4096
+$$ RD_BAND s64 = 2
+
+$ rd_ax [4]f32 = [1.0, 0.0, 0.0, 0.0]
+$ rd_ay [4]f32 = [0.0, 1.0, 0.0, 0.0]
+$ rd_az [4]f32 = [0.0, 0.0, 1.0, 0.0]
+
+; small vector helpers. A point or color is the first three lanes; the fourth stays 0
+
+@ rd_v3 (x f32, y f32, z f32) f32x4 {
+  ^ (f32x4(x) * *f32x4(&rd_ax[0])') + (f32x4(y) * *f32x4(&rd_ay[0])') + (f32x4(z) * *f32x4(&rd_az[0])')
+}
+
+@ rd_dot (a f32x4, c f32x4) f32 {
+  ^ \vsum(a * c)
+}
+
+@ rd_unit (a f32x4) f32x4 {
+  $ l f32 = \vsum(a * a)
+  ? l < 0.000000000000000000000000000001 {
+    ^ *f32x4(&rd_az[0])'
+  }
+  ^ a * f32x4(1.0 / \sqrt(l))
+}
+
+@ rd_cross (a f32x4, c f32x4) f32x4 {
+  $ ax f32 = \vget(a, 0)
+  $ ay f32 = \vget(a, 1)
+  $ az f32 = \vget(a, 2)
+  $ cx f32 = \vget(c, 0)
+  $ cy f32 = \vget(c, 1)
+  $ cz f32 = \vget(c, 2)
+  ^ rd_v3((ay * cz) - (az * cy), (az * cx) - (ax * cz), (ax * cy) - (ay * cx))
+}
+
+@ rd_clamp (x f32, lo f32, hi f32) f32 {
+  ? x < lo {
+    ^ lo
+  }
+  ? x > hi {
+    ^ hi
+  }
+  ^ x
+}
+
+@ rd_step (lo f32, hi f32, x f32) f32 {
+  $ t f32 = rd_clamp((x - lo) / (hi - lo), 0.0, 1.0)
+  ^ (t * t) * (3.0 - (2.0 * t))
+}
+
+@ rd_load3 (p *f32) f32x4 {
+  ^ rd_v3(p[0], p[1], p[2])
+}
+
+; the tree of boxes
+
+%RtJob { node s64, lo s64, hi s64, depth s64 }
+
+@ rt_half (lo f32x4, hi f32x4) f32 {
+  $ d f32x4 = hi - lo
+  $ x f32 = \vget(d, 0)
+  $ y f32 = \vget(d, 1)
+  $ z f32 = \vget(d, 2)
+  ^ (x * y) + (y * z) + (z * x)
+}
+
+@ rtree_new (sc *%RScene) %RTree {
+  $ nt s64 = sc.nt
+  $~ tr %RTree
+  ? nt < 1 {
+    ^ tr
+  }
+  tr.nodes = *f32(new(((nt * 2) + 2) * 32))
+  tr.tris = *f32(new(nt * 48))
+  tr.ids = *s32(new(nt * 4))
+  $ bx *f32x4 = *f32x4(new(nt * 32))
+  ? (tr.nodes == *f32(0)) || (tr.tris == *f32(0)) || (tr.ids == *s32(0)) || (bx == *f32x4(0)) {
+    del(*u8(bx))
+    rtree_free(&tr)
+    ^ tr
+  }
+  * i 0 nt {
+    $ a f32x4 = rd_load3(sc.pos + (i * 9))
+    $ c f32x4 = rd_load3(sc.pos + ((i * 9) + 3))
+    $ d f32x4 = rd_load3(sc.pos + ((i * 9) + 6))
+    bx[i * 2] = \vmin(a, \vmin(c, d))
+    bx[(i * 2) + 1] = \vmax(a, \vmax(c, d))
+    tr.ids[i] = s32(i)
+  }
+  $~ jobs [160]%RtJob
+  $~ nj s64 = 1
+  jobs[0] = %RtJob{ node: 0, lo: 0, hi: nt, depth: 0 }
+  tr.nn = 2
+  * nj > 0 {
+    nj -= 1
+    $ j %RtJob = jobs[nj]
+    $ mid s64 = rt_split(&tr, bx, &j)
+    ? mid > 0 {
+      $ kid s64 = tr.nn
+      tr.nn += 2
+      tr.nodes[(j.node * 8) + 3] = f32(kid)
+      jobs[nj] = %RtJob{ node: kid, lo: j.lo, hi: mid, depth: j.depth + 1 }
+      jobs[nj + 1] = %RtJob{ node: kid + 1, lo: mid, hi: j.hi, depth: j.depth + 1 }
+      nj += 2
+    }
+  }
+  del(*u8(bx))
+  * i 0 nt {
+    $ p *f32 = sc.pos + (s64(tr.ids[i]) * 9)
+    $ q *f32 = tr.tris + (i * 12)
+    $ a f32x4 = rd_load3(p)
+    *f32x4(q)' = a
+    *f32x4(q + 4)' = rd_load3(p + 3) - a
+    *f32x4(q + 8)' = rd_load3(p + 6) - a
+  }
+  tr.nt = nt
+  $ lo f32x4 = rd_load3(tr.nodes)
+  $ hi f32x4 = rd_load3(tr.nodes + 4)
+  tr.mid = (lo + hi) * f32x4(0.5)
+  tr.r2 = rd_dot(hi - lo, hi - lo) * 0.2501
+  ^ tr
+}
+
+@ rtree_free (tr *%RTree) v {
+  del(*u8(tr.nodes))
+  del(*u8(tr.tris))
+  del(*u8(tr.ids))
+  tr.nodes = *f32(0)
+  tr.tris = *f32(0)
+  tr.ids = *s32(0)
+  tr.nt = 0
+  ^
+}
+
+@ rt_lane (p *f32x4, k s64) f32 {
+  $ q *f32 = *f32(p)
+  ^ q[k]
+}
+
+; writes the box of one node and picks where to cut its triangles in two: the first triangle of
+; the second half, or 0 when the node is a leaf
+@ rt_split (tr *%RTree, bx *f32x4, j *%RtJob) s64 {
+  $ ids *s32 = tr.ids
+  $ j0 s64 = j.lo
+  $ n s64 = j.hi - j.lo
+  $~ lo f32x4 = f32x4(RD_FAR)
+  $~ hi f32x4 = f32x4(-RD_FAR)
+  $~ clo f32x4 = f32x4(RD_FAR)
+  $~ chi f32x4 = f32x4(-RD_FAR)
+  * i j0 (j.hi) {
+    $ t s64 = s64(ids[i]) * 2
+    $ a f32x4 = bx[t]
+    $ c f32x4 = bx[t + 1]
+    $ m f32x4 = a + c
+    lo = \vmin(lo, a)
+    hi = \vmax(hi, c)
+    clo = \vmin(clo, m)
+    chi = \vmax(chi, m)
+  }
+  $ nd *f32 = tr.nodes + (j.node * 8)
+  *f32x4(nd)' = lo
+  *f32x4(nd + 4)' = hi
+  nd[3] = f32(j.lo)
+  nd[7] = f32(n)
+  ? n <= 2 {
+    ^ 0
+  }
+  $~ cl [4]f32
+  $~ ch [4]f32
+  *f32x4(&cl[0])' = clo
+  *f32x4(&ch[0])' = chi
+  $~ ax s64 = 0
+  * a 1 3 {
+    ? (ch[a] - cl[a]) > (ch[ax] - cl[ax]) {
+      ax = a
+    }
+  }
+  $ wide f32 = ch[ax] - cl[ax]
+  $~ cut s64 = 0
+  ? (wide > 0.0000001) && (j.depth < 50) {
+    $~ blo [16]f32x4
+    $~ bhi [16]f32x4
+    $~ bn [16]s64
+    * k 0 RT_BINS {
+      blo[k] = f32x4(RD_FAR)
+      bhi[k] = f32x4(-RD_FAR)
+      bn[k] = 0
+    }
+    $ sc f32 = 15.999 / wide
+    $ base f32 = cl[ax]
+    * i j0 (j.hi) {
+      $ t s64 = s64(ids[i]) * 2
+      $ m f32 = rt_lane(bx + t, ax) + rt_lane(bx + (t + 1), ax)
+      $ k s64 = min(15, max(0, s64((m - base) * sc)))
+      blo[k] = \vmin(blo[k], bx[t])
+      bhi[k] = \vmax(bhi[k], bx[t + 1])
+      bn[k] += 1
+    }
+    ; the cost of every cut: sweep from the right, then from the left
+    $~ right [16]f32
+    $~ l2 f32x4 = f32x4(RD_FAR)
+    $~ h2 f32x4 = f32x4(-RD_FAR)
+    $~ c2 s64 = 0
+    $~ k s64 = 15
+    * k > 0 {
+      l2 = \vmin(l2, blo[k])
+      h2 = \vmax(h2, bhi[k])
+      c2 += bn[k]
+      right[k] = 0.0
+      ? c2 > 0 {
+        right[k] = rt_half(l2, h2) * f32(c2)
+      }
+      k -= 1
+    }
+    $~ best f32 = RD_FAR * RD_FAR
+    l2 = f32x4(RD_FAR)
+    h2 = f32x4(-RD_FAR)
+    c2 = 0
+    * q 1 RT_BINS {
+      l2 = \vmin(l2, blo[q - 1])
+      h2 = \vmax(h2, bhi[q - 1])
+      c2 += bn[q - 1]
+      ? (c2 > 0) && (c2 < n) {
+        $ cost f32 = (rt_half(l2, h2) * f32(c2)) + right[q]
+        ? cost < best {
+          best = cost
+          cut = q
+        }
+      }
+    }
+    ? (n <= RT_LEAF) && (best >= (rt_half(lo, hi) * f32(n - 1))) {
+      ^ 0
+    }
+    ? cut > 0 {
+      $~ a s64 = j.lo
+      $~ z s64 = j.hi - 1
+      * a <= z {
+        $ t s64 = s64(ids[a]) * 2
+        $ m f32 = rt_lane(bx + t, ax) + rt_lane(bx + (t + 1), ax)
+        ? min(15, max(0, s64((m - base) * sc))) < cut {
+          a += 1
+        } : {
+          $ keep s32 = ids[a]
+          ids[a] = ids[z]
+          ids[z] = keep
+          z -= 1
+        }
+      }
+      ? (a > j.lo) && (a < j.hi) {
+        nd[7] = 0.0
+        ^ a
+      }
+    }
+  }
+  ? n <= RT_LEAF {
+    ^ 0
+  }
+  ; no useful cut: halve the list as it stands, which always ends
+  nd[7] = 0.0
+  ^ j.lo + (n / 2)
+}
+
+; stack is room for 160 numbers, handed in so that it is not cleared for every ray
+; the nearest triangle along a ray before hit.t, or with any set, whether there is one at all
+@ rt_trace (tr *%RTree, o f32x4, d0 f32x4, any b, stack *s64, hit *%RHit) b {
+  ; most rays miss the ball round the model: ask that first
+  $ oc f32x4 = tr.mid - o
+  $ along f32 = \vsum(oc * d0)
+  $ away f32 = \vsum(oc * oc)
+  ? (away > tr.r2) && ((along <= 0.0) || ((away - (along * along)) > tr.r2)) {
+    ^ 0
+  }
+  $ nodes *f32 = tr.nodes
+  $ tris *f32 = tr.tris
+  $ ox f32 = \vget(o, 0)
+  $ oy f32 = \vget(o, 1)
+  $ oz f32 = \vget(o, 2)
+  $~ dx f32 = \vget(d0, 0)
+  $~ dy f32 = \vget(d0, 1)
+  $~ dz f32 = \vget(d0, 2)
+  ? (dx < 0.00000001) && (dx > -0.00000001) {
+    dx = 0.00000001
+  }
+  ? (dy < 0.00000001) && (dy > -0.00000001) {
+    dy = 0.00000001
+  }
+  ? (dz < 0.00000001) && (dz > -0.00000001) {
+    dz = 0.00000001
+  }
+  $ inv f32x4 = rd_v3(1.0 / dx, 1.0 / dy, 1.0 / dz)
+  $~ sp s64 = 0
+  $~ best f32 = hit.t
+  $~ found b = 0
+  $~ at s64 = 0
+  * 1 {
+    $ nd *f32 = nodes + (at * 8)
+    $ cnt s64 = s64(nd[7])
+    $ first s64 = s64(nd[3])
+    ? cnt > 0 {
+      * i first (first + cnt) {
+        $ q *f32 = tris + (i * 12)
+        $ ax f32 = q[4]
+        $ ay f32 = q[5]
+        $ az f32 = q[6]
+        $ bx f32 = q[8]
+        $ by f32 = q[9]
+        $ bz f32 = q[10]
+        $ px f32 = (dy * bz) - (dz * by)
+        $ py f32 = (dz * bx) - (dx * bz)
+        $ pz f32 = (dx * by) - (dy * bx)
+        $ det f32 = (ax * px) + (ay * py) + (az * pz)
+        ? det != 0.0 {
+          $ f f32 = 1.0 / det
+          $ sx f32 = ox - q[0]
+          $ sy f32 = oy - q[1]
+          $ sz f32 = oz - q[2]
+          $ u f32 = ((sx * px) + (sy * py) + (sz * pz)) * f
+          ? (u >= 0.0) && (u <= 1.0) {
+            $ qx f32 = (sy * az) - (sz * ay)
+            $ qy f32 = (sz * ax) - (sx * az)
+            $ qz f32 = (sx * ay) - (sy * ax)
+            $ w f32 = ((dx * qx) + (dy * qy) + (dz * qz)) * f
+            ? (w >= 0.0) && ((u + w) <= 1.0) {
+              $ t f32 = ((bx * qx) + (by * qy) + (bz * qz)) * f
+              ? (t > 0.0) && (t < best) {
+                ? any {
+                  ^ 1
+                }
+                best = t
+                hit.t = t
+                hit.u = u
+                hit.v = w
+                hit.tri = i
+                found = 1
+              }
+            }
+          }
+        }
+      }
+    } : {
+      $ kid *f32 = nodes + (first * 8)
+      $ a0 f32x4 = (*f32x4(kid)' - o) * inv
+      $ a1 f32x4 = (*f32x4(kid + 4)' - o) * inv
+      $ c0 f32x4 = (*f32x4(kid + 8)' - o) * inv
+      $ c1 f32x4 = (*f32x4(kid + 12)' - o) * inv
+      $ an f32x4 = \vmin(a0, a1)
+      $ af f32x4 = \vmax(a0, a1)
+      $ cn f32x4 = \vmin(c0, c1)
+      $ cf f32x4 = \vmax(c0, c1)
+      $ t0 f32 = \vmax(\vmax(\vget(an, 0), \vget(an, 1)), \vmax(\vget(an, 2), f32(0.0)))
+      $ t1 f32 = \vmin(\vmin(\vget(af, 0), \vget(af, 1)), \vmin(\vget(af, 2), best))
+      $ t2 f32 = \vmax(\vmax(\vget(cn, 0), \vget(cn, 1)), \vmax(\vget(cn, 2), f32(0.0)))
+      $ t3 f32 = \vmin(\vmin(\vget(cf, 0), \vget(cf, 1)), \vmin(\vget(cf, 2), best))
+      $ ha b = t0 <= (t1 * 1.000001)
+      $ hc b = t2 <= (t3 * 1.000001)
+      ? ha && hc {
+        ? t0 <= t2 {
+          stack[sp] = first + 1
+          at = first
+        } : {
+          stack[sp] = first
+          at = first + 1
+        }
+        sp += 1
+        *>
+      }
+      ? ha {
+        at = first
+        *>
+      }
+      ? hc {
+        at = first + 1
+        *>
+      }
+    }
+    ? sp == 0 {
+      *<
+    }
+    sp -= 1
+    at = stack[sp]
+  }
+  ^ found
+}
+
+; everything the workers share. The pixel sheets hold four numbers a pixel:
+; rad color as drawn; alb paint color and how far smoothing applies; irr light and coverage;
+; nrm normal and surface kind; pos place
+%RCtx {
+  sc *%RScene, tr *%RTree, vw *%RView, out *u8
+  w s64, h s64, spp s64
+  eye f32x4, fwd f32x4, right f32x4, up f32x4
+  tx f32, ty f32, persp b, floor b
+  zf f32, mid f32x4, size f32, eps f32
+  key f32x4, kx f32x4, ky f32x4, keycol f32x4
+  box1 f32x4, box2 f32x4
+  open f32x4
+  circ *f32x4, seq *u32
+  rad *f32x4, alb *f32x4, irr *f32x4, tmp *f32x4, nrm *f32x4, pos *f32x4
+  step s64, glows b
+}
+
+@ rd_hash (a u32) u32 {
+  $~ x u32 = a
+  x = (x ^ (x >> 16)) * 0x7feb352d
+  x = (x ^ (x >> 15)) * 0x846ca68b
+  ^ x ^ (x >> 16)
+}
+
+; the light of the studio's walls and ceiling in a direction: soft, warmer low, brighter above
+@ rd_sky (d f32x4) f32x4 {
+  $ z f32 = \vget(d, 2)
+  ? z < 0.0 {
+    $ g f32 = 0.40 + (z * 0.20)
+    ^ rd_v3(g, g * 0.97, g * 0.93)
+  }
+  $ g f32 = 0.40 + (z * 0.48)
+  ^ rd_v3(g * (1.0 - (0.03 * z)), g * 0.985, g * (0.94 + (0.08 * z)))
+}
+
+; what a shiny surface sees: the same walls, plus two large soft lamps and a dark band low down
+@ rd_studio (cx *%RCtx, d f32x4, rough f32) f32x4 {
+  $ soft f32 = 0.04 + (rough * 0.45)
+  $~ c f32x4 = rd_sky(d) * f32x4(0.30 + (0.70 * rd_step(-0.15, 0.75, \vget(d, 2))))
+  $ a f32 = rd_dot(d, cx.box1)
+  $ k f32 = rd_dot(d, cx.box2)
+  c += rd_v3(1.0, 0.97, 0.92) * f32x4((3.4 / (1.0 + (rough * 1.6))) * rd_step(0.86 - soft, 0.86 + soft, a))
+  c += rd_v3(0.90, 0.95, 1.0) * f32x4((1.7 / (1.0 + (rough * 1.6))) * rd_step(0.90 - soft, 0.90 + soft, k))
+  ^ c
+}
+
+; the share of the lamp seen from a point: one ray to a random spot on it
+@ rd_lamp (cx *%RCtx, st *s64, p f32x4, u f32, w u32) f32 {
+  $ r f32 = \sqrt(u) * 0.13
+  $ c f32x4 = cx.circ[s64(w >> 20)] * f32x4(r)
+  $ d f32x4 = rd_unit(cx.key + (cx.kx * f32x4(\vget(c, 0))) + (cx.ky * f32x4(\vget(c, 1))))
+  $~ hit %RHit
+  hit.t = RD_FAR
+  ? rt_trace(cx.tr, p, d, 1, st, &hit) {
+    ^ 0.0
+  }
+  ^ 1.0
+}
+
+@ rd_u01 (x u32) f32 {
+  ^ f32(s64(x >> 8)) * 0.000000059604644775390625
+}
+
+; two directions square to n
+@ rd_side (n f32x4) f32x4 {
+  $ x f32 = \vget(n, 0)
+  ? (x > 0.7) || (x < -0.7) {
+    ^ rd_unit(rd_cross(n, *f32x4(&rd_ay[0])'))
+  }
+  ^ rd_unit(rd_cross(n, *f32x4(&rd_ax[0])'))
+}
+
+; the light that comes back along a second ray: its surface's color times a rough guess of the
+; light there. rough < 0 marks a ray that gathers light for a matt surface
+@ rd_second (cx *%RCtx, st *s64, p f32x4, d f32x4, u f32, w u32, rough f32, struck *b) f32x4 {
+  $~ hit %RHit
+  hit.t = RD_FAR
+  struck' = 0
+  ? rt_trace(cx.tr, p, d, 0, st, &hit) {
+    struck' = 1
+    $ id s64 = s64(cx.tr.ids[hit.tri])
+    $ q *f32 = cx.tr.tris + (hit.tri * 12)
+    $~ g f32x4 = rd_unit(rd_cross(*f32x4(q + 4)', *f32x4(q + 8)'))
+    ? rd_dot(g, d) > 0.0 {
+      g = f32x4(0.0) - g
+    }
+    $ wa f32x4 = f32x4((1.0 - hit.u) - hit.v)
+    $ wb f32x4 = f32x4(hit.u)
+    $ wc f32x4 = f32x4(hit.v)
+    $ np *f32 = cx.sc.nrm + (id * 9)
+    $ cp1 *f32 = cx.sc.col + (id * 9)
+    $~ n f32x4 = rd_unit((rd_load3(np) * wa) + (rd_load3(np + 3) * wb) + (rd_load3(np + 6) * wc))
+    ? rd_dot(n, g) < 0.0 {
+      n = f32x4(0.0) - n
+    }
+    $ col f32x4 = (rd_load3(cp1) * wa) + (rd_load3(cp1 + 3) * wb) + (rd_load3(cp1 + 6) * wc)
+    $ m *%RMat = cx.sc.mats + s64(cx.sc.mat[id])
+    $~ e f32x4 = rd_sky(n) * f32x4(0.62)
+    $ nl f32 = rd_dot(n, cx.key)
+    ? (nl > 0.0) && (rd_dot(g, cx.key) > 0.0) {
+      $ at f32x4 = p + (d * f32x4(hit.t)) + (g * f32x4(cx.eps))
+      e += cx.keycol * f32x4(nl * rd_lamp(cx, st, at, u, w))
+    }
+    ? m.glow > 0.0 {
+      e += f32x4(\vmin(m.glow, f32(9.0)))
+    }
+    ; a very bright hit seen by one ray in many would leave a speck, so it is held back
+    $ c f32x4 = col * e
+    $ top f32 = \vmax(\vmax(\vget(c, 0), \vget(c, 1)), \vget(c, 2))
+    ? top > 3.0 {
+      ^ c * f32x4(3.0 / top)
+    }
+    ^ c
+  }
+  $ dz f32 = \vget(d, 2)
+  ? cx.floor && (dz < -0.0001) {
+    $ t f32 = (cx.zf - \vget(p, 2)) / dz
+    $ at f32x4 = p + (d * f32x4(t)) + (*f32x4(&rd_az[0])' * f32x4(cx.eps))
+    $ off f32x4 = at - cx.mid
+    $~ see f32 = 1.0
+    ? rd_dot(off, off) < (cx.size * cx.size * 4.0) {
+      see = rd_lamp(cx, st, at, u, w)
+    }
+    $ e f32x4 = f32x4(0.55) + (cx.keycol * f32x4(\vget(cx.key, 2) * see))
+    ^ rd_v3(0.46, 0.44, 0.415) * e
+  }
+  ? rough >= 0.0 {
+    ^ rd_studio(cx, d, rough)
+  }
+  ^ rd_sky(d)
+}
+
+; the backdrop, a warm gray that is lighter behind the model. x and y run -1..1
+@ rd_backdrop (x f32, y f32) f32x4 {
+  $ r f32 = ((x * x) * 0.55) + (((y - 0.05) * (y - 0.05)) * 0.60)
+  $ g f32 = 0.32 + (0.34 / (1.0 + (r * 1.7)))
+  ^ rd_v3(g, g * 0.955, g * 0.895)
+}
+
+; one row band of the picture
+@ rd_band (arg s64, block s64, worker s64) b {
+  $ cx *%RCtx = *%RCtx(arg)
+  $~ st [160]s64
+  $ y0 s64 = block * RD_BAND
+  $ y1 s64 = min(cx.h, (block + 1) * RD_BAND)
+  * y y0 y1 {
+    * x 0 cx.w {
+      rd_pixel(cx, &st[0], x, y)
+    }
+  }
+  ^ 1
+}
+
+@ rd_pixel (cx *%RCtx, st *s64, x s64, y s64) v {
+  $~ done f32 = 0.0
+  $~ mixed b = 0
+  $~ busy b = 0
+  $~ lit b = 0
+  $~ sum1 f32 = 0.0
+  $~ sum2 f32 = 0.0
+  $ lum f32x4 = *f32x4(&rd_lum[0])'
+  $~ k0 f32 = -1.0
+  $~ n0 f32x4 = f32x4(0.0)
+  $~ c0 f32x4 = f32x4(0.0)
+  $~ rad f32x4 = f32x4(0.0)
+  $~ alb f32x4 = f32x4(0.0)
+  $~ irr f32x4 = f32x4(0.0)
+  $~ nrm f32x4 = f32x4(0.0)
+  $~ pos f32x4 = f32x4(0.0)
+  $~ cover f32 = 0.0
+  $~ smooth f32 = 0.0
+  $~ kind f32 = 0.0
+  $ h0 u32 = rd_hash(u32((y * 16384) + x) + 0x9e3779b9)
+  $ h1 u32 = rd_hash(h0 + 1)
+  $ h2 u32 = rd_hash(h0 + 2)
+  $ h3 u32 = rd_hash(h0 + 3)
+  $ h4 u32 = rd_hash(h0 + 4)
+  $ h5 u32 = rd_hash(h0 + 5)
+  $ h6 u32 = rd_hash(h0 + 6)
+  $ h7 u32 = rd_hash(h0 + 7)
+  $ h8 u32 = rd_hash(h0 + 8)
+  $ mask s64 = cx.spp - 1
+  $ az f32x4 = *f32x4(&rd_az[0])'
+  $ few s64 = max(8, cx.spp / 6)
+  $ some s64 = max(12, cx.spp / 3)
+  $ half s64 = max(12, cx.spp / 2)
+  * s 0 cx.spp {
+    ; when the first few rays all met the same plain surface and found the same light, more would
+    ; say the same. Shiny, patterned and curved places get some more, and so does anything a
+    ; glowing part may reach. Outlines and uneven light get them all
+    ? (s >= few) && !mixed && (!lit || (s >= half)) && ((cover == 0.0) || (cover == done)) {
+      ? !busy || (s >= some) {
+        $ avg f32 = sum1 / done
+        $ off f32 = 0.07 * (avg + 0.05)
+        ? ((sum2 / done) - (avg * avg)) <= ((off * off) * done) {
+          *<
+        }
+      }
+    }
+    done += 1.0
+    $ q0 s64 = s * 2
+    ; each purpose walks the same well-spread points in its own order
+    $~ i1 s64 = s
+    $~ i2 s64 = s
+    $~ i3 s64 = s
+    ? (cx.spp & mask) == 0 {
+      i1 = s ^ (s64(h7) & mask)
+      i2 = s ^ (s64(h7 >> 8) & mask)
+      i3 = s ^ (s64(h7 >> 16) & mask)
+    }
+    $ jx f32 = rd_u01(cx.seq[q0] ^ h0)
+    $ jy f32 = rd_u01(cx.seq[q0 + 1] ^ h1)
+    $ px f32 = (((f32(x) + jx) / f32(cx.w)) * 2.0) - 1.0
+    $ py f32 = 1.0 - (((f32(y) + jy) / f32(cx.h)) * 2.0)
+    $ back f32x4 = rd_backdrop(px, py)
+    $~ o f32x4 = cx.eye
+    $~ d f32x4 = cx.fwd
+    $ sx f32x4 = cx.right * f32x4(px * cx.tx)
+    $ sy f32x4 = cx.up * f32x4(py * cx.ty)
+    ? cx.persp {
+      d = rd_unit(cx.fwd + sx + sy)
+    } : {
+      o = cx.eye + sx + sy
+    }
+    $~ hit %RHit
+    hit.t = RD_FAR
+    ? !rt_trace(cx.tr, o, d, 0, st, &hit) {
+      $ dz f32 = \vget(d, 2)
+      ? !cx.floor || (dz > -0.0001) {
+        rad += back
+        *>
+      }
+      ; the floor takes the backdrop's color, darkened by what the model hides from it, so it
+      ; has no far edge
+      $ t f32 = (cx.zf - \vget(o, 2)) / dz
+      $ p f32x4 = o + (d * f32x4(t)) + (az * f32x4(cx.eps))
+      $ off f32x4 = (p - cx.mid) * f32x4(1.0 / cx.size)
+      $ far f32 = \sqrt(rd_dot(off, off))
+      ? far > 5.0 {
+        rad += back
+        *>
+      }
+      $ fade f32 = 1.0 - rd_step(2.5, 5.0, far)
+      $~ e f32x4 = cx.open
+      $ see f32 = rd_lamp(cx, st, p, rd_u01(cx.seq[i1 * 2] ^ h2), cx.seq[(i1 * 2) + 1] ^ h3)
+      e = e - (cx.keycol * f32x4(\vget(cx.key, 2) * (1.0 - see)))
+      $ u f32 = rd_u01(cx.seq[i2 * 2] ^ h4)
+      $ c f32x4 = cx.circ[s64((cx.seq[(i2 * 2) + 1] ^ h5) >> 20)] * f32x4(\sqrt(u))
+      $ bd f32x4 = c + (az * f32x4(\sqrt(1.0 - u)))
+      $~ struck b = 0
+      $ got f32x4 = rd_second(cx, st, p, bd, rd_u01(cx.seq[i3 * 2] ^ h8), cx.seq[(i3 * 2) + 1] ^ h6, -1.0, &struck)
+      ? struck {
+        e += got - rd_sky(bd)
+      }
+      $ ratio f32x4 = f32x4(1.0) + (((e / (cx.open + f32x4(0.000001))) - f32x4(1.0)) * f32x4(fade))
+      rad += back * ratio
+      alb += back
+      irr += ratio
+      $ br f32 = rd_dot(ratio, lum)
+      sum1 += br
+      sum2 += br * br
+      lit = lit || (cx.glows && (far < 2.0))
+      nrm += az
+      pos += p
+      cover += 1.0
+      smooth += 1.0
+      kind += 1000.0
+      ? s == 0 {
+        k0 = 1000.0
+      } : ? k0 != 1000.0 {
+        mixed = 1
+      }
+      *>
+    }
+
+    ; the model
+    $ id s64 = s64(cx.tr.ids[hit.tri])
+    $ tq *f32 = cx.tr.tris + (hit.tri * 12)
+    $~ g f32x4 = rd_unit(rd_cross(*f32x4(tq + 4)', *f32x4(tq + 8)'))
+    $~ flip b = 0
+    ? rd_dot(g, d) > 0.0 {
+      g = f32x4(0.0) - g
+      flip = 1
+    }
+    $ wa f32x4 = f32x4((1.0 - hit.u) - hit.v)
+    $ wb f32x4 = f32x4(hit.u)
+    $ wc f32x4 = f32x4(hit.v)
+    $ np *f32 = cx.sc.nrm + (id * 9)
+    $ pp *f32 = cx.sc.pos + (id * 9)
+    $ cq *f32 = cx.sc.col + (id * 9)
+    $ sign f32x4 = f32x4(1.0 - (2.0 * f32(s64(flip))))
+    $ na f32x4 = rd_load3(np) * sign
+    $ nb f32x4 = rd_load3(np + 3) * sign
+    $ nc f32x4 = rd_load3(np + 6) * sign
+    $~ n f32x4 = rd_unit((na * wa) + (nb * wb) + (nc * wc))
+    ? rd_dot(n, g) < 0.0 {
+      n = g
+    }
+    $ nd f32 = rd_dot(n, d)
+    ? nd > -0.02 {
+      n = rd_unit(n - (d * f32x4(nd + 0.02)))
+    }
+    $ col f32x4 = (rd_load3(cq) * wa) + (rd_load3(cq + 3) * wb) + (rd_load3(cq + 6) * wc)
+    $ p f32x4 = o + (d * f32x4(hit.t))
+    ; lift the start of the next rays to the round surface the flat triangle stands for, which
+    ; keeps the edge of the shade smooth
+    $~ lift f32x4 = f32x4(0.0)
+    lift += na * wa * f32x4(\vmax(f32(0.0), 0.0 - rd_dot(p - rd_load3(pp), na)))
+    lift += nb * wb * f32x4(\vmax(f32(0.0), 0.0 - rd_dot(p - rd_load3(pp + 3), nb)))
+    lift += nc * wc * f32x4(\vmax(f32(0.0), 0.0 - rd_dot(p - rd_load3(pp + 6), nc)))
+    $ from f32x4 = p + lift + (g * f32x4(cx.eps))
+
+    $ mk s64 = s64(cx.sc.mat[id])
+    $ m *%RMat = cx.sc.mats + mk
+    $ rough f32 = rd_clamp(m.rough, 0.04, 1.0)
+    $ metal f32 = rd_clamp(m.metal, 0.0, 1.0)
+    $ view f32x4 = f32x4(0.0) - d
+    $ nv f32 = \vmax(rd_dot(n, view), f32(0.02))
+
+    ; the lamp
+    $~ see f32 = 0.0
+    $ nl f32 = rd_dot(n, cx.key)
+    ? nl > 0.0 {
+      see = rd_lamp(cx, st, from, rd_u01(cx.seq[i1 * 2] ^ h2), cx.seq[(i1 * 2) + 1] ^ h3)
+    }
+    $~ e f32x4 = cx.keycol * f32x4(see * \vmax(nl, f32(0.0)))
+
+    ; light from all round, one random direction
+    $~ struck b = 0
+    ? metal < 0.99 {
+      $ u f32 = rd_u01(cx.seq[i2 * 2] ^ h4)
+      $ c f32x4 = cx.circ[s64((cx.seq[(i2 * 2) + 1] ^ h5) >> 20)] * f32x4(\sqrt(u))
+      $ sa f32x4 = rd_side(n)
+      $ sb f32x4 = rd_cross(n, sa)
+      $~ bd f32x4 = (sa * f32x4(\vget(c, 0))) + (sb * f32x4(\vget(c, 1))) + (n * f32x4(\sqrt(1.0 - u)))
+      $ under f32 = rd_dot(bd, g)
+      ? under < 0.01 {
+        bd = rd_unit(bd + (g * f32x4(0.02 - under)))
+      }
+      e += rd_second(cx, st, from, bd, rd_u01(cx.seq[i3 * 2] ^ h8), cx.seq[(i3 * 2) + 1] ^ h6, -1.0, &struck)
+    }
+
+    ; the shine: the lamp's highlight, then the reflected room
+    $ a f32 = rough * rough
+    $ gl f32 = (1.0 - nv)
+    $ g2 f32 = gl * gl
+    $ fz f32 = (g2 * g2) * gl * (0.55 - (rough * 0.45))
+    $ f0 f32x4 = (rd_v3(0.04, 0.04, 0.04) * f32x4(1.0 - metal)) + (col * f32x4(metal))
+    $ fr f32x4 = f0 + ((rd_v3(1.0, 1.0, 1.0) - f0) * f32x4(fz))
+    $~ shine f32x4 = f32x4(0.0)
+    ? see > 0.0 {
+      $ hv f32x4 = rd_unit(cx.key + view)
+      $ nh f32 = \vmax(rd_dot(n, hv), f32(0.0))
+      $ al f32 = \vmax(a, f32(0.03))
+      $ a2 f32 = al * al
+      $ dn f32 = ((nh * nh) * (a2 - 1.0)) + 1.0
+      $ k f32 = al * 0.5
+      $ vis f32 = 1.0 / (4.0 * ((nl * (1.0 - k)) + k) * ((nv * (1.0 - k)) + k))
+      $ sp f32 = ((a2 / (dn * dn)) * vis) * nl
+      shine += cx.keycol * f32x4(\vmin(sp, f32(12.0)))
+    }
+    $~ rn f32x4 = n
+    ? rough > 0.06 {
+      $ u f32 = rd_u01(cx.seq[i3 * 2] ^ h6)
+      $ c2 f32 = (1.0 - u) / (1.0 + (((a * a) - 1.0) * u))
+      $ c f32x4 = cx.circ[s64((cx.seq[(i3 * 2) + 1] ^ h8) >> 20)] * f32x4(\sqrt(\vmax(1.0 - c2, f32(0.0))))
+      $ sa f32x4 = rd_side(n)
+      $ sb f32x4 = rd_cross(n, sa)
+      rn = (sa * f32x4(\vget(c, 0))) + (sb * f32x4(\vget(c, 1))) + (n * f32x4(\sqrt(c2)))
+    }
+    $~ rf f32x4 = d - (rn * f32x4(2.0 * rd_dot(d, rn)))
+    $ low f32 = rd_dot(rf, g)
+    ? low < 0.01 {
+      rf = rd_unit(rf + (g * f32x4(0.02 - low)))
+    }
+    ? (metal > 0.01) || (rough < 0.55) {
+      $~ was b = 0
+      shine += \vmin(rd_second(cx, st, from, rf, rd_u01(cx.seq[i1 * 2] ^ h5), cx.seq[(i1 * 2) + 1] ^ h4, rough, &was), f32x4(6.0))
+    } : {
+      ? !struck {
+        shine += rd_studio(cx, rf, rough)
+      }
+    }
+
+    $ matt f32x4 = col * f32x4(1.0 - metal)
+    $~ c f32x4 = f32x4(0.0)
+    ? metal > 0.5 {
+      ; a metal's light is what it reflects
+      c = (matt * e) + (fr * shine)
+      alb += fr
+      irr += shine
+      smooth += rd_clamp((rough - 0.12) * 4.0, 0.0, 1.0)
+    } : {
+      c = (matt * e) + (fr * shine)
+      alb += matt
+      irr += e
+      smooth += 1.0
+    }
+    ? m.glow > 0.0 {
+      ; drawn dimmer than it lights the scene, so its color still shows
+      c = (c * f32x4(0.25)) + (col * f32x4(0.75 + (0.25 * \vmin(m.glow, f32(4.0)))))
+    }
+    rad += \vmin(c, f32x4(5.0))
+    nrm += n
+    pos += p
+    cover += 1.0
+    kind += f32(mk)
+    $ br f32 = rd_dot(e, lum)
+    sum1 += br
+    sum2 += br * br
+    lit = cx.glows
+    ? s == 0 {
+      k0 = f32(mk)
+      n0 = n
+      c0 = col
+      busy = (rough < 0.12) || (metal > 0.5)
+    } : {
+      $ dc f32x4 = col - c0
+      ? k0 != f32(mk) {
+        mixed = 1
+      } : ? (rd_dot(n, n0) < 0.97) || (rd_dot(dc, dc) > (0.004 * rd_dot(c0, c0))) {
+        busy = 1
+      }
+    }
+  }
+  $ inv f32x4 = f32x4(1.0 / done)
+  $ i s64 = (y * cx.w) + x
+  cx.rad[i] = rad * inv
+  $ aw f32x4 = *f32x4(&rd_aw[0])'
+  $~ share f32x4 = f32x4(0.0)
+  ? cover > 0.0 {
+    share = f32x4(1.0 / cover)
+  }
+  $ part f32 = cover / done
+  ; a pixel on an outline mixes two surfaces: it keeps its own average, which is already smooth
+  ? mixed || ((cover > 0.0) && (cover < done)) {
+    smooth = 0.0
+  }
+  cx.alb[i] = (alb * inv) + (aw * f32x4(smooth / done))
+  cx.irr[i] = (irr * share) + (aw * f32x4(part))
+  cx.nrm[i] = (nrm * share) + (aw * share * f32x4(kind))
+  cx.pos[i] = pos * share
+  ^
+}
+
+$ rd_aw [4]f32 = [0.0, 0.0, 0.0, 1.0]
+$ rd_kern [5]f32 = [0.0625, 0.25, 0.375, 0.25, 0.0625]
+$ rd_lum [4]f32 = [0.3, 0.5, 0.2, 0.0]
+
+; one pass of smoothing over the light: neighbors step pixels apart count when they lie on the
+; same flat piece of the same surface and are not much lighter or darker
+@ rd_smooth (arg s64, block s64, worker s64) b {
+  $ cx *%RCtx = *%RCtx(arg)
+  $ y0 s64 = block * RD_BAND
+  $ y1 s64 = min(cx.h, (block + 1) * RD_BAND)
+  $ st s64 = cx.step
+  $ lum f32x4 = *f32x4(&rd_lum[0])'
+  $ flat f32 = 1.0 / (cx.size * 0.012)
+  $ tight f32 = 1.0 / (0.16 + (0.5 / f32(st)))
+  * y y0 y1 {
+    * x 0 cx.w {
+      $ i s64 = (y * cx.w) + x
+      $ me f32x4 = cx.irr[i]
+      $ part f32 = \vget(me, 3)
+      ? part <= 0.0 {
+        cx.tmp[i] = me
+        *>
+      }
+      $ n0 f32x4 = cx.nrm[i]
+      $ p0 f32x4 = cx.pos[i]
+      $ k0 f32 = \vget(n0, 3)
+      $ nn f32x4 = n0 - (*f32x4(&rd_aw[0])' * f32x4(k0))
+      ; judge brightness against the pixels around, so that a lone speck cannot vouch for itself
+      $~ l0 f32 = rd_dot(me, lum)
+      ? st == 1 {
+        $~ ln f32 = 1.0
+        $ up s64 = max(y - 1, 0)
+        $ left s64 = max(x - 1, 0)
+        * yy up (min(y + 2, cx.h)) {
+          * xx left (min(x + 2, cx.w)) {
+            $ j s64 = (yy * cx.w) + xx
+            $ dk f32 = \vget(cx.nrm[j], 3) - k0
+            ? (dk < 0.01) && (dk > -0.01) && (j != i) {
+              l0 += rd_dot(cx.irr[j], lum)
+              ln += 1.0
+            }
+          }
+        }
+        l0 = l0 / ln
+      }
+      $ ls f32 = tight / (l0 + 0.15)
+      $~ sum f32x4 = f32x4(0.0)
+      $~ tot f32 = 0.0
+      * b1 0 5 {
+        $ yy s64 = y + ((b1 - 2) * st)
+        ? (yy < 0) || (yy >= cx.h) {
+          *>
+        }
+        * a1 0 5 {
+          $ xx s64 = x + ((a1 - 2) * st)
+          ? (xx < 0) || (xx >= cx.w) {
+            *>
+          }
+          $ j s64 = (yy * cx.w) + xx
+          $ nj f32x4 = cx.nrm[j]
+          $ dk f32 = \vget(nj, 3) - k0
+          ? (dk > 0.01) || (dk < -0.01) {
+            *>
+          }
+          $ ej f32x4 = cx.irr[j]
+          ? \vget(ej, 3) <= 0.0 {
+            *>
+          }
+          $~ wn f32 = (rd_dot(nn, nj) - 0.80) * 5.0
+          ? wn <= 0.0 {
+            *>
+          }
+          wn = wn * wn
+          wn = wn * wn
+          $ dp f32 = rd_dot(cx.pos[j] - p0, nn) * flat
+          $ dl f32 = (rd_dot(ej, lum) - l0) * ls
+          $ w f32 = ((rd_kern[a1] * rd_kern[b1]) * wn) / ((1.0 + (dp * dp * 4.0)) * (1.0 + (dl * dl * dl * dl)))
+          sum += ej * f32x4(w)
+          tot += w
+        }
+      }
+      ? tot > 0.000001 {
+        $ avg f32x4 = sum * f32x4(1.0 / tot)
+        cx.tmp[i] = (avg - (*f32x4(&rd_aw[0])' * f32x4(\vget(avg, 3) - part)))
+      } : {
+        cx.tmp[i] = me
+      }
+    }
+  }
+  ^ 1
+}
+
+; brightness on the way to the screen: true to the paint up to the middle, then a slow bend so
+; bright spots do not clip, then the sRGB curve
+@ rd_film (x0 f32) u8 {
+  $ x f64 = f64(x0) * 0.80
+  $~ y f64 = x
+  ? !(x > 0.0) {
+    ^ 0
+  }
+  ? x > 0.5 {
+    y = 0.5 + (0.5 * (1.0 - exp((0.5 - x) * 1.5)))
+  }
+  ; a touch more depth in the darks
+  y = y * (0.86 + (0.14 * \sqrt(y)))
+  ? y <= 0.0031308 {
+    y = y * 12.92
+  } : {
+    y = (1.055 * pow(y, 0.4166666666666667)) - 0.055
+  }
+  ^ u8(max(0, min(255, s64((y * 255.0) + 0.5))))
+}
+
+; puts the smoothed light back under the paint and writes the bytes. cx.tmp holds the light as it
+; was before smoothing
+@ rd_finish (arg s64, block s64, worker s64) b {
+  $ cx *%RCtx = *%RCtx(arg)
+  $ y0 s64 = block * RD_BAND
+  $ y1 s64 = min(cx.h, (block + 1) * RD_BAND)
+  $ i0 s64 = y0 * cx.w
+  * i i0 (y1 * cx.w) {
+    $ al f32x4 = cx.alb[i]
+    $ c f32x4 = cx.rad[i] + (al * (cx.irr[i] - cx.pos[i]) * f32x4(\vget(al, 3)))
+    cx.out[i * 3] = rd_film(\vget(c, 0))
+    cx.out[(i * 3) + 1] = rd_film(\vget(c, 1))
+    cx.out[(i * 3) + 2] = rd_film(\vget(c, 2))
+  }
+  ^ 1
+}
+
+; places the camera so the whole model fits inside the margin
+@ rd_aim (cx *%RCtx, vw *%RView) v {
+  $ rad f64 = M_PI / 180.0
+  $ cy f64 = cos(vw.yaw * rad)
+  $ sy f64 = sin(vw.yaw * rad)
+  $ cp1 f64 = cos(vw.pitch * rad)
+  $ sp f64 = sin(vw.pitch * rad)
+  ; from the model towards the camera, then the picture's right and up
+  $ to f32x4 = rd_v3(f32(sy * cp1), f32(0.0 - (cy * cp1)), f32(sp))
+  cx.fwd = f32x4(0.0) - to
+  cx.right = rd_v3(f32(cy), f32(sy), 0.0)
+  cx.up = rd_v3(f32(0.0 - (sy * sp)), f32(cy * sp), f32(cp1))
+  $ room f32 = f32(1.0 - (2.0 * fmin(0.45, fmax(0.0, vw.margin))))
+  $ aspect f32 = f32(vw.w) / f32(vw.h)
+  $ half f32 = 0.2217
+  $~ ty f32 = half * room
+  $~ tx f32 = half * room * aspect
+  ? !vw.persp {
+    ty = 0.0
+    tx = 0.0
+  }
+  $~ x0 f32 = -RD_FAR
+  $~ x1 f32 = -RD_FAR
+  $~ y0 f32 = -RD_FAR
+  $~ y2 f32 = -RD_FAR
+  * i 0 (cx.sc.nt * 3) {
+    $ q f32x4 = rd_load3(cx.sc.pos + (i * 3)) - cx.mid
+    $ z f32 = rd_dot(q, cx.fwd)
+    $ x f32 = rd_dot(q, cx.right)
+    $ y f32 = rd_dot(q, cx.up)
+    x0 = \vmax(x0, x - (tx * z))
+    x1 = \vmax(x1, (0.0 - x) - (tx * z))
+    y0 = \vmax(y0, y - (ty * z))
+    y2 = \vmax(y2, (0.0 - y) - (ty * z))
+  }
+  $ hx f32 = (x0 - x1) * 0.5
+  $ hy f32 = (y0 - y2) * 0.5
+  $ aim f32x4 = cx.mid + (cx.right * f32x4(hx)) + (cx.up * f32x4(hy))
+  ? vw.persp {
+    $ back f32 = \vmax(((x0 + x1) * 0.5) / tx, ((y0 + y2) * 0.5) / ty)
+    cx.eye = aim - (cx.fwd * f32x4(back))
+    cx.ty = half
+    cx.tx = half * aspect
+  } : {
+    $ size f32 = \vmax((y0 + y2) * 0.5, ((x0 + x1) * 0.5) / aspect) / room
+    cx.eye = aim - (cx.fwd * f32x4(cx.size * 4.0))
+    cx.ty = size
+    cx.tx = size * aspect
+  }
+
+  ; the lamp and the two soft boxes turn with the camera and stay above the floor
+  cx.key = rd_from(cy, sy, -0.62, -0.62, 0.92)
+  cx.kx = rd_side(cx.key)
+  cx.ky = rd_cross(cx.key, cx.kx)
+  cx.keycol = rd_v3(1.62, 1.52, 1.36)
+  cx.box1 = rd_from(cy, sy, -0.95, -0.45, 0.75)
+  cx.box2 = rd_from(cy, sy, 1.0, 0.25, 0.55)
+  ^
+}
+
+; a direction given as right, away and up from the camera's side of the model
+@ rd_from (cy f64, sy f64, r f64, away f64, up f64) f32x4 {
+  ^ rd_unit(rd_v3(f32((r * cy) - (away * sy)), f32((r * sy) + (away * cy)), f32(up)))
+}
+
+@ render (sc *%RScene, tr *%RTree, vw %RView, out *u8) s64 {
+  ? (vw.w < 1) || (vw.h < 1) || (vw.w > 16384) || (vw.h > 16384) || (out == *u8(0)) || (tr.nt < 1) || (vw.workers < 0) {
+    ^ -1
+  }
+  $~ view %RView = vw
+  $~ cx %RCtx
+  cx.sc = sc
+  cx.tr = tr
+  cx.vw = &view
+  cx.out = out
+  cx.w = vw.w
+  cx.h = vw.h
+  cx.spp = max(1, min(vw.samples, RD_MAX_SAMPLES))
+  cx.persp = vw.persp
+  cx.floor = vw.floor
+  $ lo f32x4 = rd_load3(tr.nodes)
+  $ hi f32x4 = rd_load3(tr.nodes + 4)
+  $ wide f32x4 = hi - lo
+  cx.mid = (lo + hi) * f32x4(0.5)
+  cx.size = \vmax(\sqrt(rd_dot(wide, wide)) * 0.5, f32(0.000001))
+  cx.eps = cx.size * 0.0002
+  cx.zf = tr.nodes[2]
+  rd_aim(&cx, &view)
+  * i 0 (sc.nt) {
+    ? sc.mats[s64(sc.mat[i])].glow > 0.0 {
+      cx.glows = 1
+    }
+  }
+
+  $ np s64 = vw.w * vw.h
+  $ mem *u8 = new(np * 96)
+  $ circ *u8 = new(RD_CIRCLE * 16)
+  $ seq *u8 = new(RD_MAX_SAMPLES * 8)
+  ~ del(mem)
+  ~ del(circ)
+  ~ del(seq)
+  ? (mem == *u8(0)) || (circ == *u8(0)) || (seq == *u8(0)) {
+    ^ -2
+  }
+  cx.rad = *f32x4(mem)
+  cx.alb = cx.rad + np
+  cx.irr = cx.alb + np
+  cx.tmp = cx.irr + np
+  cx.nrm = cx.tmp + np
+  cx.pos = cx.nrm + np
+  cx.circ = *f32x4(circ)
+  cx.seq = *u32(seq)
+  * i 0 RD_CIRCLE {
+    $ a f64 = (f64(i) + 0.5) * (M_TAU / 4096.0)
+    cx.circ[i] = rd_v3(f32(cos(a)), f32(sin(a)), 0.0)
+  }
+  ; a well-spread set of points: the bits of i reversed, and their partner row
+  * i 0 RD_MAX_SAMPLES {
+    $~ a u32 = 0
+    $~ c u32 = 0
+    $~ v1 u32 = 0x80000000
+    $~ v2 u32 = 0x80000000
+    $~ k s64 = i
+    * k > 0 {
+      ? (k & 1) != 0 {
+        a = a ^ v1
+        c = c ^ v2
+      }
+      v1 = v1 >> 1
+      v2 = v2 ^ (v2 >> 1)
+      k = k >> 1
+    }
+    cx.seq[i * 2] = a
+    cx.seq[(i * 2) + 1] = c
+  }
+  ; the light on open floor: the lamp plus the average of the walls
+  $~ all f32x4 = f32x4(0.0)
+  * i 0 RD_MAX_SAMPLES {
+    $ u f32 = (f32(i) + 0.5) / 256.0
+    all += rd_sky(rd_v3(\sqrt(u), 0.0, \sqrt(1.0 - u)))
+  }
+  cx.open = (all * f32x4(1.0 / 256.0)) + (cx.keycol * f32x4(\vget(cx.key, 2)))
+
+  $ bands s64 = ((vw.h + RD_BAND) - 1) / RD_BAND
+  ? parallel_blocks(bands, vw.workers, s64(&cx), @rd_band) != 0 {
+    ^ -3
+  }
+  ; smooth back and forth between two sheets, keeping the first one for the finish
+  $ first *f32x4 = cx.irr
+  $ spare *f32x4 = *f32x4(new(np * 16))
+  ? spare == *f32x4(0) {
+    ^ -2
+  }
+  ~ del(*u8(spare))
+  $~ from *f32x4 = first
+  $~ to *f32x4 = cx.tmp
+  * pass 0 4 {
+    cx.irr = from
+    cx.tmp = to
+    cx.step = (1 << pass)
+    ? parallel_blocks(bands, vw.workers, s64(&cx), @rd_smooth) != 0 {
+      ^ -3
+    }
+    from = to
+    to = cx.tmp
+    ? pass == 0 {
+      to = spare
+    } : {
+      to = cx.irr
+    }
+  }
+  cx.irr = from
+  cx.pos = first
+  ? parallel_blocks(bands, vw.workers, s64(&cx), @rd_finish) != 0 {
+    ^ -3
+  }
+  ^ 0
+}

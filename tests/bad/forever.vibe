@@ -1,0 +1,8 @@
+<<"kiln.vibe"
+
+@ model (k *%Kiln) v {
+  $~ n = 0
+  * 1 {
+    n += 1
+  }
+}

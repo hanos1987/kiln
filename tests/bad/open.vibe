@@ -1,0 +1,7 @@
+<<"kiln.vibe"
+
+@ model (k *%Kiln) v {
+  $~ m %Mesh = mesh_box(20.0, 20.0, 20.0)
+  m.nt = m.nt - 1
+  k.part("box", m, k.paint(0xC8412E, 0.4))
+}

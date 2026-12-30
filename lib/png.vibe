@@ -1,0 +1,361 @@
+; png.vibe: writes PNG pictures. Include it yourself:
+;
+;   <<"png.vibe"
+;
+;   png_write(path, w, h, rgb) s64   a PNG file at path
+;   png_encode(w, h, rgb, out) s64   the same bytes, appended to a %Buf
+;   png_crc32(p, n) u32              CRC-32 (the PNG chunk check)
+;   png_adler32(p, n) u32            Adler-32 (the zlib check)
+;
+; rgb holds 8-bit RGB, 3 bytes per pixel, rows top to bottom, no padding. The
+; path is a C string (a string literal's .p works). Both calls return 0 on
+; success, or a negative error: -1 bad size or null pixels, -2 out of memory,
+; -3 cannot open the file, -4 write failed.
+;
+; Each row is stored as differences from its neighbors, by whichever of the
+; PNG row filters leaves the smallest numbers. The result is packed with
+; repeats found through hash chains and the fixed Huffman codes.
+
+<<"heap.vibe"
+
+$~ png_crc_tab [256]u32
+$~ png_crc_ready = 0
+
+@ png_crc_init () v {
+  ? png_crc_ready != 0 {
+    ^
+  }
+  * n 0 256 {
+    $~ c u32 = u32(n)
+    * k 0 8 {
+      ? (c & 1) != 0 {
+        c = (c >> 1) ^ 0xEDB88320
+      } : {
+        c = (c >> 1)
+      }
+    }
+    png_crc_tab[n] = c
+  }
+  png_crc_ready = 1
+  ^
+}
+
+@ png_crc32 (p *u8, n s64) u32 {
+  png_crc_init()
+  $~ c u32 = 0xFFFFFFFF
+  * i 0 n {
+    $ ix s64 = s64((c ^ u32(p[i])) & 255)
+    c = png_crc_tab[ix] ^ (c >> 8)
+  }
+  ^ c ^ 0xFFFFFFFF
+}
+
+@ png_adler32 (p *u8, n s64) u32 {
+  $~ a u32 = 1
+  $~ b u32 = 0
+  * i 0 n {
+    a = (a + u32(p[i])) % 65521
+    b = (b + a) % 65521
+  }
+  ^ (b << 16) | a
+}
+
+; appends x as four big-endian bytes
+@ png_be32 (out *%Buf, x u32) v {
+  bpc(out, u8(x >> 24))
+  bpc(out, u8(x >> 16))
+  bpc(out, u8(x >> 8))
+  bpc(out, u8(x))
+  ^
+}
+
+; the packed stream, written low bit first
+%PngBits { out *%Buf, acc u64, n s64 }
+
+@ png_bits (bw *%PngBits, x s64, n s64) v {
+  bw.acc = bw.acc | (u64(x) << u64(bw.n))
+  bw.n += n
+  * bw.n >= 8 {
+    bpc(bw.out, u8(bw.acc & 255))
+    bw.acc = bw.acc >> 8
+    bw.n -= 8
+  }
+  ^
+}
+
+; Huffman codes go in high bit first, so turn them round
+@ png_code (bw *%PngBits, code s64, n s64) v {
+  $~ r s64 = 0
+  $~ c s64 = code
+  * i 0 n {
+    r = (r << 1) | (c & 1)
+    c = c >> 1
+  }
+  png_bits(bw, r, n)
+  ^
+}
+
+; one symbol of the fixed literal and length code
+@ png_symbol (bw *%PngBits, s s64) v {
+  ? s < 144 {
+    png_code(bw, s + 48, 8)
+    ^
+  }
+  ? s < 256 {
+    png_code(bw, s + 256, 9)
+    ^
+  }
+  ? s < 280 {
+    png_code(bw, s - 256, 7)
+    ^
+  }
+  png_code(bw, s - 88, 8)
+  ^
+}
+
+$ png_len_base [29]s64 = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+$ png_len_more [29]s64 = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+$ png_dist_base [30]s64 = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+$ png_dist_more [30]s64 = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+
+; "the len bytes from dist back, again"
+@ png_repeat (bw *%PngBits, len s64, dist s64) v {
+  $~ k s64 = 28
+  * png_len_base[k] > len {
+    k -= 1
+  }
+  png_symbol(bw, 257 + k)
+  png_bits(bw, len - png_len_base[k], png_len_more[k])
+  k = 29
+  * png_dist_base[k] > dist {
+    k -= 1
+  }
+  png_code(bw, k, 5)
+  png_bits(bw, dist - png_dist_base[k], png_dist_more[k])
+  ^
+}
+
+@ png_hash3 (p *u8) s64 {
+  $ x u32 = u32(p[0]) | (u32(p[1]) << 8) | (u32(p[2]) << 16)
+  ^ s64((x * 0x9E3779B1) >> 17)
+}
+
+$$ PNG_WINDOW s64 = 32768
+$$ PNG_TRIES s64 = 24
+
+; appends the packed form of n bytes as one block with the fixed codes. 0, or -2 out of memory
+@ png_deflate (out *%Buf, p *u8, n s64) s64 {
+  $ head *s32 = *s32(new(PNG_WINDOW * 4))
+  $ prev *s32 = *s32(new(PNG_WINDOW * 4))
+  ~ del(*u8(head))
+  ~ del(*u8(prev))
+  ? (head == *s32(0)) || (prev == *s32(0)) {
+    ^ -2
+  }
+  * i 0 PNG_WINDOW {
+    head[i] = -1
+    prev[i] = -1
+  }
+  $~ bw %PngBits = %PngBits{ out: out, acc: 0, n: 0 }
+  png_bits(&bw, 1, 1)
+  png_bits(&bw, 1, 2)
+  $~ i s64 = 0
+  * i < n {
+    $~ best s64 = 0
+    $~ dist s64 = 0
+    ? (i + 3) <= n {
+      $ h s64 = png_hash3(p + i)
+      $ most s64 = min(258, n - i)
+      $~ c s64 = s64(head[h])
+      $~ tries s64 = PNG_TRIES
+      * (c >= 0) && ((i - c) <= 32767) && (tries > 0) {
+        ? (best == 0) || ((best < most) && (p[c + best] == p[i + best])) {
+          $~ l s64 = 0
+          * (l < most) && (p[c + l] == p[i + l]) {
+            l += 1
+          }
+          ? l > best {
+            best = l
+            dist = i - c
+            ? l >= 130 {
+              tries = 1
+            }
+          }
+        }
+        $ nx s64 = s64(prev[c & 32767])
+        ? nx >= c {
+          *<
+        }
+        c = nx
+        tries -= 1
+      }
+      prev[i & 32767] = head[h]
+      head[h] = s32(i)
+    }
+    ; a short repeat from far away costs more than the bytes themselves
+    ? (best >= 4) || ((best == 3) && (dist < 4096)) {
+      png_repeat(&bw, best, dist)
+      $ next s64 = i + 1
+      * k next (i + best) {
+        ? (k + 3) <= n {
+          $ h s64 = png_hash3(p + k)
+          prev[k & 32767] = head[h]
+          head[h] = s32(k)
+        }
+      }
+      i += best
+    } : {
+      png_symbol(&bw, s64(p[i]))
+      i += 1
+    }
+  }
+  png_symbol(&bw, 256)
+  ? bw.n > 0 {
+    png_bits(&bw, 0, 8 - bw.n)
+  }
+  ^ 0
+}
+
+; row filter kind (0 none, 1 left, 2 above, 3 the mean of both, 4 the closest guess) into dst.
+; Returns the sum of the sizes of the numbers left, the smaller the better
+@ png_filter (kind s64, row *u8, above *u8, n s64, dst *u8) s64 {
+  $~ sum s64 = 0
+  * i 0 n {
+    $~ a s64 = 0
+    $~ c s64 = 0
+    ? i >= 3 {
+      a = s64(row[i - 3])
+      c = s64(above[i - 3])
+    }
+    $ u s64 = s64(above[i])
+    $~ guess s64 = 0
+    ? kind == 1 {
+      guess = a
+    } : ? kind == 2 {
+      guess = u
+    } : ? kind == 3 {
+      guess = (a + u) >> 1
+    } : ? kind == 4 {
+      $ da s64 = abs(u - c)
+      $ du s64 = abs(a - c)
+      $ dc s64 = abs((a + u) - (c * 2))
+      ? (da <= du) && (da <= dc) {
+        guess = a
+      } : ? du <= dc {
+        guess = u
+      } : {
+        guess = c
+      }
+    }
+    $ x s64 = (s64(row[i]) - guess) & 255
+    dst[i] = u8(x)
+    ? x < 128 {
+      sum += x
+    } : {
+      sum += 256 - x
+    }
+  }
+  ^ sum
+}
+
+; appends one PNG chunk: length, type, data, then the CRC of type and data
+@ png_chunk (out *%Buf, kind *u8, data *u8, n s64) v {
+  png_be32(out, u32(n))
+  $ start s64 = out.n
+  bpb(out, kind, 4)
+  ? n > 0 {
+    bpb(out, data, n)
+  }
+  png_be32(out, png_crc32(out.p + start, out.n - start))
+  ^
+}
+
+@ png_encode (w s64, h s64, rgb *u8, out *%Buf) s64 {
+  ? (w < 1) || (h < 1) || (w > 16384) || (h > 16384) || ((w * h) > 67108864) {
+    ^ -1
+  }
+  ? rgb == *u8(0) {
+    ^ -1
+  }
+  $ rowb s64 = w * 3
+  $ rawn s64 = h * (rowb + 1)
+  $ raw *u8 = new(rawn)
+  $ spare *u8 = new(rowb * 2)
+  ~ del(raw)
+  ~ del(spare)
+  ? (raw == *u8(0)) || (spare == *u8(0)) {
+    ^ -2
+  }
+  set(spare, 0, rowb * 2)
+  * y 0 h {
+    $ dst *u8 = raw + (y * (rowb + 1))
+    $ row *u8 = rgb + (y * rowb)
+    $~ above *u8 = spare + rowb
+    ? y > 0 {
+      above = row - rowb
+    }
+    dst[0] = 0
+    $~ best s64 = png_filter(0, row, above, rowb, dst + 1)
+    * kind 1 5 {
+      $ sum s64 = png_filter(kind, row, above, rowb, spare)
+      ? sum < best {
+        best = sum
+        dst[0] = u8(kind)
+        cp(dst + 1, spare, rowb)
+      }
+    }
+  }
+
+  ; the zlib stream: header, packed bytes, Adler-32 of the bytes before packing
+  $~ zs %Buf = bnew()
+  ~ bfree(&zs)
+  bpc(&zs, 0x78)
+  bpc(&zs, 0x01)
+  $ rc s64 = png_deflate(&zs, raw, rawn)
+  ? rc < 0 {
+    ^ rc
+  }
+  png_be32(&zs, png_adler32(raw, rawn))
+
+  ; signature, IHDR (8-bit RGB), IDAT, IEND
+  $ sig [8]u8 = [137, 80, 78, 71, 13, 10, 26, 10]
+  bpb(out, sig, 8)
+  $~ ih [13]u8
+  ih[0] = u8(w >> 24)
+  ih[1] = u8(w >> 16)
+  ih[2] = u8(w >> 8)
+  ih[3] = u8(w)
+  ih[4] = u8(h >> 24)
+  ih[5] = u8(h >> 16)
+  ih[6] = u8(h >> 8)
+  ih[7] = u8(h)
+  ih[8] = 8
+  ih[9] = 2
+  png_chunk(out, "IHDR".p, ih, 13)
+  png_chunk(out, "IDAT".p, zs.p, zs.n)
+  png_chunk(out, "IEND".p, *u8(0), 0)
+  ^ 0
+}
+
+@ png_write (path *u8, w s64, h s64, rgb *u8) s64 {
+  $~ out = bnew()
+  ~ bfree(&out)
+  $ rc s64 = png_encode(w, h, rgb, &out)
+  ? rc < 0 {
+    ^ rc
+  }
+  $ fd s64 = fo(path, O_WRONLY | O_CREAT | O_TRUNC, 420)
+  ? fd < 0 {
+    ^ -3
+  }
+  ~ fc(fd)
+  $~ off s64 = 0
+  * off < out.n {
+    $ k s64 = wr(fd, out.p + off, out.n - off)
+    ? k <= 0 {
+      ^ -4
+    }
+    off += k
+  }
+  ^ 0
+}

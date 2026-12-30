@@ -1,0 +1,292 @@
+; kiln.vibe: the kiln command. It compiles a model program with Vibe and runs it inside limits on
+; time, memory and file size. The kiln script next to this folder builds it on first use.
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"fs.vibe"
+
+$$ KC_OUT_MAX s64 = 65536        ; the most text shown from one run
+$$ KC_FILE_MAX s64 = 1073741824  ; the largest file a run may write: 1 GB
+
+%KcPoll { fd s32, ev s16, rev s16 }
+%KcLimit { soft s64, hard s64 }
+%KcEnd { code s64, sig s64, late b }
+%KcOpts { file %Str, out %Str, secs s64, mem s64, cores s64, big b }
+
+@ kc_usage () v {
+  \print("kiln: make 3D models by writing small Vibe programs\n\n")
+  \print("  kiln build FILE.vibe     build the model: a .glb file and a sheet of pictures\n")
+  \print("  kiln help                this text\n\n")
+  \print("Options for build:\n")
+  \print("  --out DIR      where the files go (default: out)\n")
+  \print("  --large        also draw one large picture, 1024 x 1024\n")
+  \print("  --time S       stop after S seconds (default 120)\n")
+  \print("  --memory MB    the most memory a build may use (default 2048)\n")
+  \print("  --cores N      how many processor cores to use (default 4)\n\n")
+  \print("Start from a file in examples/. GUIDE.md lists every shape and paint.\n")
+}
+
+@ kc_limit (what s64, most s64) v {
+  $~ l %KcLimit = %KcLimit{ soft: most, hard: most }
+  \160(what, &l)
+}
+
+; run argv inside the limits, passing its text on. Everything it started is stopped with it.
+@ kc_run (argv *%Str, n s64, o *%KcOpts) %KcEnd {
+  $~ end %KcEnd = %KcEnd{ code: 127, sig: 0, late: 0 }
+  $ av **u8 = **u8(new((n + 1) * 8))
+  * i 0 n {
+    av[i] = fs_cstr(argv[i])
+  }
+  av[n] = *u8(0)
+  $~ fds [2]s32
+  ? \293(&fds[0], O_CLOEXEC) < 0 {
+    ^ end
+  }
+  $ stop s64 = now_ns() + (o.secs * 1000000000)
+  $ kid s64 = fork()
+  ? kid == 0 {
+    \109(0, 0)                    ; its own group, so all of it can be stopped together
+    \157(1, 9, 0, 0, 0)           ; stop it if kiln itself goes away
+    \141(0, 0, 10)                ; lower priority: the computer stays usable
+    kc_limit(9, o.mem * 1048576)  ; memory
+    kc_limit(0, o.secs * o.cores) ; processor time, all cores together
+    kc_limit(1, KC_FILE_MAX)      ; file size
+    kc_limit(4, 0)                ; no crash dumps
+    dup2(s64(fds[1]), 1)
+    dup2(s64(fds[1]), 2)
+    exec(av[0], av, envp0())
+    ex(127)
+  }
+  \3(s64(fds[1]))
+  ? kid < 0 {
+    ^ end
+  }
+  $ buf *u8 = new(4096)
+  $~ shown = 0
+  * 1 {
+    $ left s64 = ((stop - now_ns()) / 1000000)
+    ? left <= 0 {
+      end.late = 1
+      *<
+    }
+    $~ pf %KcPoll = %KcPoll{ fd: fds[0], ev: s16(1), rev: s16(0) }
+    $ r s64 = \7(&pf, 1, left)
+    ? r == -4 {
+      *>
+    }
+    ? r <= 0 {
+      end.late = 1
+      *<
+    }
+    $ got s64 = rd(s64(fds[0]), buf, 4096)
+    ? got <= 0 {
+      *<
+    }
+    $ room s64 = min(got, KC_OUT_MAX - shown)
+    ? room > 0 {
+      wr(1, buf, room)
+      shown += room
+      ? shown == KC_OUT_MAX {
+        \print("\n(the rest of its text is not shown)\n")
+      }
+    }
+  }
+  ; the pipe can close before the program ends: keep to the same deadline
+  $~ st s32 = 0
+  $~ done s64 = 0
+  * (done == 0) && !end.late {
+    done = \61(kid, &st, 1, 0)
+    ? done == 0 {
+      ? now_ns() > stop {
+        end.late = 1
+      } : {
+        nap(2)
+      }
+    }
+  }
+  \62(-kid, 9)
+  ? done == 0 {
+    \61(kid, &st, 0, 0)
+  }
+  \3(s64(fds[0]))
+  $ ws s64 = s64(st)
+  end.sig = ws & 127
+  end.code = (ws >> 8) & 255
+  del(buf)
+  ^ end
+}
+
+; this process's own environment, for the programs it starts
+@ envp0 () **u8 {
+  $~ n = 0
+  * envp(n) != *u8(0) {
+    n += 1
+  }
+  $ e **u8 = **u8(alloc((n + 1) * 8))
+  * i 0 n {
+    e[i] = envp(i)
+  }
+  e[n] = *u8(0)
+  ^ e
+}
+
+@ kc_fail (msg %Str) s64 {
+  \eprint("kiln: {}\n", msg)
+  ^ 1
+}
+
+@ kc_compile (o *%KcOpts, exe %Str, check b) %KcEnd {
+  $~ av [7]%Str
+  av[0] = env("KILN_VIBEC")
+  av[1] = o.file
+  av[2] = "-I"
+  av[3] = \fmt("{}/lib", env("KILN_HOME"))
+  av[4] = "-o"
+  av[5] = exe
+  av[6] = "--check"
+  $~ n = 6
+  ? check {
+    n = 7
+  }
+  ^ kc_run(&av[0], n, o)
+}
+
+@ kc_start (o *%KcOpts, exe %Str, name %Str) %KcEnd {
+  $~ av [5]%Str
+  av[0] = exe
+  av[1] = o.out
+  av[2] = name
+  av[3] = "0"
+  ? o.big {
+    av[3] = "1"
+  }
+  av[4] = \fmt("{}", o.cores)
+  ^ kc_run(&av[0], 5, o)
+}
+
+@ kc_name_ok (s %Str) b {
+  * i 0 s.n {
+    $ c u8 = s.p[i]
+    $ low b = (c >= `a) && (c <= `z)
+    $ up b = (c >= `A) && (c <= `Z)
+    $ dig b = (c >= `0) && (c <= `9)
+    ? !(low || up || dig || (c == `-) || (c == `_)) {
+      ^ 0
+    }
+  }
+  ^ (s.n > 0)
+}
+
+@ kc_build (o *%KcOpts) s64 {
+  ? !sends(o.file, ".vibe") {
+    ^ kc_fail(\fmt("{} is not a .vibe file", o.file))
+  }
+  ? !exists(o.file) {
+    ^ kc_fail(\fmt("there is no file called {}", o.file))
+  }
+  $ full %Str = base(o.file)
+  $ name %Str = ssub(full, 0, full.n - 5)
+  ? !kc_name_ok(name) {
+    ^ kc_fail("use only letters, digits, - and _ in the file's name")
+  }
+  $ work %Str = \fmt("{}/.build", o.out)
+  ?? mkdirp(work) {
+    |Ok(n) { }
+    |Err(code) {
+      ^ kc_fail(\fmt("cannot make the folder {}", work))
+    }
+  }
+  $ exe0 %Str = \fmt("{}/{}", work, name)
+  $~ exe %Str = exe0
+  ? sidx(exe0, `/) < 0 {
+    exe = \fmt("./{}", exe0)
+  }
+  \print("building {}\n", name)
+  $ c %KcEnd = kc_compile(o, exe, 0)
+  ? c.late {
+    ^ kc_fail(\fmt("compiling took longer than {} s and was stopped", o.secs))
+  }
+  ? (c.code != 0) || (c.sig != 0) {
+    ^ kc_fail(\fmt("{} did not compile. Each line above gives the file, line and column to fix", o.file))
+  }
+  $ r %KcEnd = kc_start(o, exe, name)
+  ? r.late || (r.sig == 24) {
+    ^ kc_fail(\fmt("the model took longer than {} s and was stopped. Look for a loop that never ends, use bigger cells, or raise --time", o.secs))
+  }
+  ? r.sig == 25 {
+    ^ kc_fail("the model tried to write a file over 1 GB and was stopped")
+  }
+  ? r.sig != 0 {
+    \print("the model crashed. Running it again with checks on, to find the line:\n")
+    ? kc_compile(o, exe, 1).code == 0 {
+      kc_start(o, exe, name)
+    }
+    ^ kc_fail(\fmt("the model crashed. Usual causes: reading past the end of an array, or needing more than {} MB (see --memory)", o.mem))
+  }
+  ? r.code != 0 {
+    ^ kc_fail("the model stopped with an error")
+  }
+  ^ 0
+}
+
+; a whole number from lo to hi for option name; stops with a message when it is not one
+@ kc_num (name %Str, s %Str, lo s64, hi s64) s64 {
+  ?? sint_chk(s) {
+    |Ok(x) {
+      ? (x >= lo) && (x <= hi) {
+        ^ x
+      }
+    }
+    |Err(code) { }
+  }
+  \eprint("kiln: {} needs a whole number from {} to {}\n", name, lo, hi)
+  ex(2)
+  ^ 0
+}
+
+@! () s64 {
+  ? (argc() < 2) || (arg(1) == "help") || (arg(1) == "--help") || (arg(1) == "-h") {
+    kc_usage()
+    ^ 0
+  }
+  ? arg(1) != "build" {
+    \eprint("kiln: there is no command called {}. Try: kiln help\n", arg(1))
+    ^ 2
+  }
+  $~ o %KcOpts = %KcOpts{ file: "", out: "out", secs: 120, mem: 2048, cores: 4, big: 0 }
+  $~ i = 2
+  * i < argc() {
+    $ a %Str = arg(i)
+    $ more b = ((i + 1) < argc())
+    ? a == "--large" {
+      o.big = 1
+    } : ? (a == "--out") && more {
+      o.out = arg(i + 1)
+      i += 1
+    } : ? (a == "--time") && more {
+      o.secs = kc_num(a, arg(i + 1), 1, 3600)
+      i += 1
+    } : ? (a == "--memory") && more {
+      o.mem = kc_num(a, arg(i + 1), 64, 65536)
+      i += 1
+    } : ? (a == "--cores") && more {
+      o.cores = kc_num(a, arg(i + 1), 1, 64)
+      i += 1
+    } : ? sstarts(a, "-") {
+      \eprint("kiln: unknown option, or one with its value missing: {}. Try: kiln help\n", a)
+      ^ 2
+    } : ? o.file.n > 0 {
+      \eprint("kiln: build one file at a time\n")
+      ^ 2
+    } : {
+      o.file = a
+    }
+    i += 1
+  }
+  ? o.file.n == 0 {
+    \eprint("kiln: which file? For example: kiln build examples/mug.vibe\n")
+    ^ 2
+  }
+  ^ kc_build(&o)
+}

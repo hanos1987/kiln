@@ -1,0 +1,151 @@
+; test_geometry.vibe: checks the shapes, the solids and the simplifier. One line a check; exits 1 when any fails.
+<<"mesh.vibe"
+<<"shapes.vibe"
+<<"sdf.vibe"
+<<"simplify.vibe"
+
+$~ tg_bad s64 = 0
+
+@ tg_say (name %Str, ok b) v {
+  ? ok {
+    \print("ok    {}\n", name)
+  } : {
+    \print("FAIL  {}\n", name)
+    tg_bad += 1
+  }
+}
+
+@ tg_near (a f64, b f64, tol f64) b {
+  ^ fabs(a - b) <= tol
+}
+
+; closed, right way out, sizes w d h within tol, lowest point at z0; vol 0 means any positive volume
+@ tg_shape (name %Str, m %Mesh, w f64, d f64, h f64, z0 f64, tol f64, vol f64, vtol f64) v {
+  $~ q = m
+  $ c %MeshCheck = mesh_check(&q)
+  $~ ok b = c.watertight && (c.degenerate == 0) && (c.pieces == 1) && (c.volume > 0.0)
+  ok = ok && tg_near(c.maxx - c.minx, w, tol) && tg_near(c.maxy - c.miny, d, tol) && tg_near(c.maxz - c.minz, h, tol) && tg_near(c.minz, z0, tol)
+  ? vol > 0.0 {
+    ok = ok && tg_near(c.volume, vol, vol * vtol)
+  }
+  tg_say(name, ok)
+  \print("        {} triangles, {} x {} x {}, bottom {}, volume {}\n", c.nt, c.maxx - c.minx, c.maxy - c.miny, c.maxz - c.minz, c.minz, c.volume)
+  ? !ok {
+    \print("        open {} shared {} flipped {} flat {} pieces {}\n", c.boundary, c.nonmanifold, c.flipped, c.degenerate, c.pieces)
+  }
+  mesh_free(&q)
+}
+
+@! () s64 {
+  tg_shape("box", mesh_box(30.0, 20.0, 10.0), 30.0, 20.0, 10.0, 0.0, 0.001, 6000.0, 0.0001)
+  tg_shape("cylinder", mesh_cylinder(10.0, 20.0, 64), 20.0, 20.0, 20.0, 0.0, 0.05, 6283.2, 0.005)
+  $ ell [12]f32 = [0.0, 0.0, 30.0, 0.0, 30.0, 10.0, 10.0, 10.0, 10.0, 30.0, 0.0, 30.0]
+  tg_shape("extruded L", mesh_extrude(ell, 6, 5.0), 30.0, 30.0, 5.0, 0.0, 0.001, 2500.0, 0.0001)
+  tg_shape("rounded box", mesh_rbox(60.0, 40.0, 30.0, 4.0, 3), 60.0, 40.0, 30.0, 0.0, 0.001, 70250.0, 0.01)
+  tg_shape("bevelled box", mesh_rbox(60.0, 40.0, 30.0, 4.0, 1), 60.0, 40.0, 30.0, 0.0, 0.001, 0.0, 0.0)
+  tg_shape("rounded box, one side fully round", mesh_rbox(60.0, 40.0, 20.0, 50.0, 4), 60.0, 40.0, 20.0, 0.0, 0.001, 0.0, 0.0)
+  tg_shape("rounded cube that is a ball", mesh_rbox(20.0, 20.0, 20.0, 10.0, 8), 20.0, 20.0, 20.0, 0.0, 0.001, 4188.8, 0.03)
+  tg_shape("ball", mesh_ball(10.0, 10.0, 10.0, 48), 20.0, 20.0, 20.0, 0.0, 0.05, 4188.8, 0.01)
+  tg_shape("egg", mesh_ball(10.0, 6.0, 15.0, 32), 20.0, 12.0, 30.0, 0.0, 0.05, 3769.9, 0.02)
+  tg_shape("cone", mesh_cone(10.0, 0.0, 30.0, 64), 20.0, 20.0, 30.0, 0.0, 0.05, 3141.6, 0.005)
+  tg_shape("cut cone", mesh_cone(10.0, 5.0, 30.0, 64), 20.0, 20.0, 30.0, 0.0, 0.05, 5497.8, 0.005)
+  tg_shape("ring", mesh_torus(20.0, 5.0, 64, 24), 50.0, 50.0, 10.0, 0.0, 0.1, 9869.6, 0.02)
+  $ cup [12]f32 = [0.0, 0.0, 40.0, 0.0, 40.0, 90.0, 36.0, 90.0, 36.0, 5.0, 0.0, 5.0]
+  tg_shape("spun cup", mesh_lathe(cup, 6, 64), 80.0, 80.0, 90.0, 0.0, 0.1, 106311.0, 0.005)
+  $ peg [8]f32 = [10.0, -5.0, 10.0, 5.0, 6.0, 5.0, 6.0, 25.0]
+  tg_shape("spun peg with flat ends", mesh_lathe(peg, 4, 32), 20.0, 20.0, 30.0, 0.0, 0.1, 0.0, 0.0)
+  $ down [6]f32 = [0.0, 20.0, 10.0, 10.0, 0.0, 0.0]
+  tg_shape("spun from the top down", mesh_lathe(down, 3, 32), 20.0, 20.0, 20.0, 0.0, 0.1, 2094.4, 0.02)
+  $ band [10]f32 = [20.0, 0.0, 24.0, 0.0, 24.0, 8.0, 20.0, 8.0, 20.0, 0.0]
+  tg_shape("spun band, a closed loop", mesh_lathe(band, 5, 64), 48.0, 48.0, 8.0, 0.0, 0.1, 4423.4, 0.005)
+  $ stick [6]f32 = [0.0, 0.0, 10.0, 0.0, 0.0, 50.0]
+  $ two [2]f32 = [5.0, 5.0]
+  tg_shape("straight tube, round ends", mesh_tube(stick, 2, two, 32, 0), 10.0, 10.0, 50.0, 5.0, 0.1, 3665.2, 0.03)
+  tg_shape("straight tube, flat ends", mesh_tube_flat(stick, 2, two, 64, 0), 10.0, 10.0, 40.0, 10.0, 0.05, 3141.6, 0.005)
+  $ hook [12]f32 = [0.0, 0.0, 0.0, 30.0, 0.0, 0.0, 30.0, 0.0, 30.0, 0.0, 0.0, 30.0]
+  $ four [4]f32 = [4.0, 4.0, 4.0, 4.0]
+  tg_shape("square hook", mesh_tube_flat(hook, 4, four, 64, 0), 34.0, 8.0, 38.0, -4.0, 0.05, 4523.9, 0.005)
+  $ tail [15]f32 = [0.0, 0.0, 10.0, 20.0, 5.0, 12.0, 35.0, -10.0, 25.0, 30.0, 0.0, 45.0, 10.0, 10.0, 50.0]
+  $ taper [5]f32 = [6.0, 5.0, 4.0, 2.0, 0.0]
+  $~ tm %Mesh = mesh_tube(tail, 5, taper, 16, 8)
+  $ tc %MeshCheck = mesh_check(&tm)
+  tg_say("curved tail that ends in a point", tc.watertight && (tc.degenerate == 0) && (tc.volume > 0.0) && (tc.pieces == 1))
+  \print("        {} triangles, volume {}\n", tc.nt, tc.volume)
+  $ frus [24]f32 = [-10.0, -10.0, 0.0, 10.0, -10.0, 0.0, 10.0, 10.0, 0.0, -10.0, 10.0, 0.0, -5.0, -5.0, 12.0, 5.0, -5.0, 12.0, 5.0, 5.0, 12.0, -5.0, 5.0, 12.0]
+  tg_shape("loft", mesh_loft(frus, 4, 2), 20.0, 20.0, 12.0, 0.0, 0.001, 2800.0, 0.001)
+  $~ cp %Mesh = mesh_copy(&tm)
+  mesh_mirror_x(&cp)
+  $ cc %MeshCheck = mesh_check(&cp)
+  tg_say("mirrored copy", cc.watertight && tg_near(cc.volume, tc.volume, 0.01) && tg_near(cc.minx, 0.0 - tc.maxx, 0.0001))
+  mesh_free(&tm)
+  mesh_free(&cp)
+
+  $~ s %Sdf = sdf_new()
+  tg_shape("solid ball", sdf_solid(&s, sdf_sphere(&s, 10.0), 0.5), 20.0, 20.0, 20.0, 0.0, 0.1, 4188.8, 0.01)
+  tg_shape("solid box, turned", sdf_solid(&s, sdf_rotate_z(&s, sdf_box(&s, 30.0, 20.0, 10.0), 90.0), 0.5), 20.0, 30.0, 10.0, 0.0, 0.1, 6000.0, 0.01)
+  $ ab s64 = sdf_union(&s, sdf_box(&s, 20.0, 20.0, 10.0), sdf_move(&s, sdf_cylinder(&s, 5.0, 30.0), 0.0, 0.0, 5.0))
+  tg_shape("solid union", sdf_solid(&s, ab, 0.7), 20.0, 20.0, 35.0, 0.0, 0.1, 5963.5, 0.01)
+  $ hole s64 = sdf_diff(&s, sdf_box(&s, 30.0, 30.0, 10.0), sdf_move(&s, sdf_cylinder(&s, 8.0, 30.0), 0.0, 0.0, -5.0))
+  tg_shape("solid with a hole", sdf_solid(&s, hole, 0.7), 30.0, 30.0, 10.0, 0.0, 0.1, 6989.4, 0.01)
+  $ blob s64 = sdf_smooth(&s, sdf_sphere(&s, 10.0), sdf_move(&s, sdf_ellipsoid(&s, 15.0, 5.0, 5.0), 12.0, 0.0, 4.0), 8.0)
+  tg_shape("smooth blend", sdf_solid(&s, blob, 0.6), 37.0, 20.0, 20.0, 0.0, 1.5, 0.0, 0.0)
+  $ vase [10]f32 = [0.0, 0.0, 15.0, 0.0, 20.0, 20.0, 8.0, 40.0, 0.0, 40.0]
+  $ sharp [5]u8 = [1, 1, 0, 1, 1]
+  $ spun s64 = sdf_lathe_m(&s, vase, 5, sharp)
+  tg_shape("spun solid", sdf_solid(&s, spun, 0.7), 40.0, 40.0, 40.0, 0.0, 1.0, 0.0, 0.0)
+  $ rough s64 = sdf_noise(&s, sdf_sphere(&s, 10.0), 1.0, 5.0, 3)
+  $~ rm %Mesh = sdf_solid(&s, rough, 0.5)
+  $ rc %MeshCheck = mesh_check(&rm)
+  tg_say("rough ball is closed", rc.watertight && (rc.volume > 0.0))
+  mesh_free(&rm)
+
+  ; every node's box holds the whole mesh and is not much bigger
+  $ many [9]s64 = [ab, hole, blob, spun, rough, sdf_rotate_x(&s, blob, 33.0), sdf_squash(&s, blob, 1.0, 2.0, 0.5), sdf_mirror_x(&s, sdf_move(&s, blob, 8.0, 0.0, 0.0)), sdf_offset(&s, sdf_ellipsoid(&s, 20.0, 5.0, 5.0), 2.0)]
+  $~ inside b = 1
+  $~ tight b = 1
+  * i 0 9 {
+    $ b %Bbox = sdf_box_of(&s, many[i])
+    $~ q %Mesh = sdf_mesh(&s, many[i], f32(b.x0 - 12.0), f32(b.y0 - 12.0), f32(b.z0 - 12.0), f32(b.x1 + 12.0), f32(b.y1 + 12.0), f32(b.z1 + 12.0), 0.8)
+    $ r %Bbox = mesh_bounds(&q)
+    $ c %MeshCheck = mesh_check(&q)
+    ? (!c.watertight) || (r.x0 < (b.x0 - 0.01)) || (r.y0 < (b.y0 - 0.01)) || (r.z0 < (b.z0 - 0.01)) || (r.x1 > (b.x1 + 0.01)) || (r.y1 > (b.y1 + 0.01)) || (r.z1 > (b.z1 + 0.01)) {
+      inside = 0
+      \print("        node {} reaches outside its box, or is open\n", i)
+    }
+    ? ((b.x1 - b.x0) > ((r.x1 - r.x0) * 1.35)) || ((b.y1 - b.y0) > ((r.y1 - r.y0) * 1.35)) || ((b.z1 - b.z0) > ((r.z1 - r.z0) * 1.35)) {
+      tight = 0
+      \print("        node {}: box {} x {} x {}, mesh {} x {} x {}\n", i, b.x1 - b.x0, b.y1 - b.y0, b.z1 - b.z0, r.x1 - r.x0, r.y1 - r.y0, r.z1 - r.z0)
+    }
+    mesh_free(&q)
+  }
+  tg_say("boxes hold their shapes", inside)
+  tg_say("boxes are not much too big", tight)
+
+  $~ sm %Mesh = sdf_solid(&s, blob, 0.4)
+  $ before %MeshCheck = mesh_check(&sm)
+  $ rep %SimpReport = mesh_simplify(&sm, 1500)
+  $ after %MeshCheck = mesh_check(&sm)
+  tg_say("simplified blend", after.watertight && (after.nt <= 1500) && (after.nt > 1000) && tg_near(after.volume, before.volume, before.volume * 0.01))
+  \print("        {} to {} triangles, volume {} to {}\n", rep.tris_in, rep.tris_out, before.volume, after.volume)
+  $~ nr %Vec<f32> = mesh_normals(&sm, 35.0)
+  $~ unit b = (nr.n == (sm.nt * 9))
+  * i 0 (nr.n / 3) {
+    $ x f64 = f64(nr.p[i * 3])
+    $ y f64 = f64(nr.p[(i * 3) + 1])
+    $ z f64 = f64(nr.p[(i * 3) + 2])
+    ? !tg_near(((x * x) + (y * y)) + (z * z), 1.0, 0.001) {
+      unit = 0
+    }
+  }
+  tg_say("a unit normal for every corner", unit)
+  vfree(&nr)
+  mesh_free(&sm)
+  sdf_free(&s)
+
+  ? tg_bad > 0 {
+    \print("{} checks failed\n", tg_bad)
+    ^ 1
+  }
+  \print("all geometry checks passed\n")
+  ^ 0
+}

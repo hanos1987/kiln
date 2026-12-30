@@ -1,0 +1,149 @@
+; kiln.vibe: the one file a model program includes. The program writes a function called model:
+;
+;   <<"kiln.vibe"
+;
+;   @ model (k *%Kiln) v {
+;     $ red s64 = k.paint(0xC8412E, 0.4)
+;     k.part("block", mesh_rbox(60.0, 40.0, 30.0, 4.0, 3), red)
+;   }
+;
+; Build it with: kiln build block.vibe. Millimeters, +Z up, the front faces -Y.
+; This file starts the program, calls model, checks each part, and writes the .glb and the pictures.
+
+<<"std.vibe"
+<<"heap.vibe"
+<<"math.vibe"
+<<"mesh.vibe"
+<<"shapes.vibe"
+<<"sdf.vibe"
+<<"simplify.vibe"
+<<"model.vibe"
+<<"export.vibe"
+<<"render.vibe"
+<<"sheet.vibe"
+
+$$ KILN_LIST s64 = 24   ; the most parts listed one by one
+
+; a length for people: 0.4, 12.5, 830
+@ kiln_len (b *%Buf, x f64) v {
+  ? x < 100.0 {
+    b.bpf(x, 1)
+  } : {
+    b.bpn(s64(x + 0.5))
+  }
+}
+
+; check one part; a broken one gets a warning line. Returns 1 when the part is sound.
+@ kiln_check (p *%Part) b {
+  $ c %MeshCheck = mesh_check(&p.m)
+  $~ ok b = 1
+  ? (c.boundary > 0) || (c.nonmanifold > 0) {
+    \print("  warning: part \"{}\" is not closed ({} open edges, {} shared by too many triangles)\n", p.name, c.boundary, c.nonmanifold)
+    ok = 0
+  }
+  ? c.flipped > 0 {
+    \print("  warning: part \"{}\" has {} places where triangles face opposite ways\n", p.name, c.flipped)
+    ok = 0
+  }
+  ? ok && (c.volume < 0.0) {
+    \print("  warning: part \"{}\" is inside out\n", p.name)
+    ok = 0
+  }
+  ^ ok
+}
+
+; one line for a part: its name, its size, and where its middle and its lowest point are
+@ kiln_part_line (p *%Part) v {
+  $ q %Bbox = mesh_bounds(&p.m)
+  $~ b %Buf = bnew()
+  b.bps("  part       ")
+  b.bps(p.name)
+  * b.n < 28 {
+    b.bpc(` )
+  }
+  b.bps(" ")
+  kiln_len(&b, q.x1 - q.x0)
+  b.bps(" x ")
+  kiln_len(&b, q.y1 - q.y0)
+  b.bps(" x ")
+  kiln_len(&b, q.z1 - q.z0)
+  $ mid %Str = \fmt(" mm, middle at x {.1} y {.1}, from z {.1} to {.1}\n", (q.x0 + q.x1) / 2.0, (q.y0 + q.y1) / 2.0, q.z0, q.z1)
+  b.bps(mid)
+  ps(bstr(&b))
+  bfree(&b)
+}
+
+; Kiln runs this with: the output folder, the name, 1 for the large picture, and how many cores to use.
+@! () s64 {
+  ? argc() < 5 {
+    \eprint("This is a Kiln model. Build it with: kiln build yourfile.vibe\n")
+    ^ 2
+  }
+  $ t0 s64 = now_ns()
+  $ dir %Str = arg(1)
+  $ name %Str = arg(2)
+  $ big b = (arg(3) == "1")
+  $ workers s64 = max(1, min(64, sint(arg(4))))
+  $~ k %Kiln = kiln_new()
+  model(&k)
+  ? k.parts.n == 0 {
+    kiln_stop("the model has no parts. Add at least one with k.part(...) or k.solid(...)")
+  }
+  $~ box %Bbox = mesh_bounds(&k.parts.p[0].m)
+  $~ tris = 0
+  $~ sound = 0
+  * i 0 k.parts.n {
+    $ p *%Part = &k.parts.p[i]
+    $ q %Bbox = mesh_bounds(&p.m)
+    box = %Bbox{ x0: fmin(box.x0, q.x0), y0: fmin(box.y0, q.y0), z0: fmin(box.z0, q.z0), x1: fmax(box.x1, q.x1), y1: fmax(box.y1, q.y1), z1: fmax(box.z1, q.z1) }
+    tris += p.m.nt
+    ? kiln_check(p) {
+      sound += 1
+    }
+  }
+  $ t1 s64 = now_ns()
+  $~ ln1 %Buf = bnew()
+  kiln_len(&ln1, box.x1 - box.x0)
+  ln1.bps(" x ")
+  kiln_len(&ln1, box.y1 - box.y0)
+  ln1.bps(" x ")
+  kiln_len(&ln1, box.z1 - box.z0)
+  ln1.bps(" mm   ")
+  ln1.bpn(tris)
+  ln1.bps(" triangles")
+  \print("  size       {} parts   {}\n", k.parts.n, bstr(&ln1))
+  * i 0 min(k.parts.n, KILN_LIST) {
+    kiln_part_line(&k.parts.p[i])
+  }
+  ? k.parts.n > KILN_LIST {
+    \print("  part       and {} more\n", k.parts.n - KILN_LIST)
+  }
+  \print("  closed     {} of {} parts\n", sound, k.parts.n)
+  ? fabs(box.z0) > 0.5 {
+    \print("  note       the lowest point is at z = {.1} mm, not on the floor\n", box.z0)
+  }
+  $ glb %Str = \fmt("{}/{}.glb", dir, name)
+  ? glb_write(&k, glb) != 0 {
+    kiln_stop(\fmt("could not write {}", glb))
+  }
+  $~ sc %RScene = scene_new(&k)
+  $~ tr %RTree = rtree_new(&sc)
+  $ sheet %Str = \fmt("{}/{}-sheet.png", dir, name)
+  ? sheet_write(&sc, &tr, name, bstr(&ln1), sheet.p, workers) != 0 {
+    kiln_stop(\fmt("could not draw or write {}", sheet))
+  }
+  $~ hero %Str = ""
+  ? big {
+    hero = \fmt("{}/{}.png", dir, name)
+    ? hero_write(&sc, &tr, hero.p, 1024, workers) != 0 {
+      kiln_stop(\fmt("could not draw or write {}", hero))
+    }
+  }
+  $ t2 s64 = now_ns()
+  \print("  time       {.2} s to make the model, {.2} s for the files and pictures\n", f64(t1 - t0) / 1.0e9, f64(t2 - t1) / 1.0e9)
+  \print("  model      {}\n  pictures   {}\n", glb, sheet)
+  ? big {
+    \print("  large      {}\n", hero)
+  }
+  ^ 0
+}

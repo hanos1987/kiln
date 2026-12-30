@@ -1,0 +1,137 @@
+<<"kiln.vibe"
+
+; A stoneware mug, 86 mm wide and 95 mm high, with coffee in it.
+
+; Half-way through the wall at height z: tells the inside from the outside.
+@ wall_mid (z f64) f64 {
+  ? z < 21.0 { ^ (27.0 + sqrt(fmax(0.0, 210.0 - ((21.0 - z) * (21.0 - z))))) } : { }
+  $ t f64 = (z - 21.0) / 190.0
+  ^ (41.0 * sqrt(1.0 - (t * t)))
+}
+
+; A scattered number from 0 to 1: the same i and n always give the same one.
+@ chance (i s64, n f64) f64 {
+  $ v f64 = sin((f64(i) * 12.99) + (n * 78.23)) * 43758.5
+  ^ (v - floor(v))
+}
+
+; Distance in mm from the glaze border: above 0 is cream, below 0 is blue-green.
+; It is a wavy line that melts into nine round-ended drips.
+@ border (x f64, y f64, z f64) f64 {
+  $ grip f64 = fmax(0.0, fmin(1.0, (x - 42.0) / 5.0))
+  $ line f64 = 59.0 + (5.0 * noise3(x / 20.0, y / 20.0, 3.0, 5))
+  $~ d f64 = z - line
+  * i 0 9 {
+    $ a f64 = (f64(i) * 0.698) + (0.3 * chance(i, 1.0))
+    $ wide f64 = 3.0 + (3.2 * chance(i, 2.0))
+    $ long f64 = 9.0 + (20.0 * chance(i, 3.0))
+    ? ((x * cos(a)) + (y * sin(a))) > 0.0 {
+      $ off f64 = (y * cos(a)) - (x * sin(a))
+      $ under f64 = fmax(0.0, ((line - long) + wide) - z)
+      $ drip f64 = wide - sqrt((off * off) + (under * under))
+      $ near f64 = fmax(0.0, 9.0 - fabs(d - drip))
+      d = fmax(d, drip) + ((near * near) / 36.0)
+    } : { }
+  }
+  ; the handle has no drips, only one plain height
+  ^ (d + (((z - 52.0) - d) * grip))
+}
+
+; Iron specks: soft round dots at scattered angles and heights, some very faint.
+@ speck (x f64, y f64, z f64) f64 {
+  $~ dark f64 = 0.0
+  ? x > 45.0 { ^ dark } : { }
+  * i 0 110 {
+    $ dz f64 = z - (8.0 + (86.0 * chance(i, 4.0)))
+    ? fabs(dz) < 2.2 {
+      $ a f64 = 6.2832 * chance(i, 5.0)
+      ? ((x * cos(a)) + (y * sin(a))) > 0.0 {
+        $ off f64 = (y * cos(a)) - (x * sin(a))
+        $ size f64 = 0.5 + (0.6 * chance(i, 6.0))
+        $ s f64 = fmin(1.0, ((size + 1.0) - sqrt((off * off) + (dz * dz))) / 1.5)
+        dark = fmax(dark, s * (0.25 + (0.65 * chance(i, 7.0))))
+      } : { }
+    } : { }
+  }
+  ^ dark
+}
+
+; Glaze color: cream above, blue-green below, brown where it runs thin.
+@ glaze (x f64, y f64, z f64) s64 {
+  $~ c s64 = rgb_mix(0xE9DCC0, 0xDCCBA8, 0.5 + (0.5 * noise3(x / 12.0, y / 12.0, z / 18.0, 2)))
+  ? sqrt((x * x) + (y * y)) > wall_mid(z) {
+    $ sea s64 = rgb_mix(0x0E3F4A, 0x1F6F72, 0.5 + (0.5 * noise3(x / 11.0, y / 11.0, z / 22.0, 8)))
+    $ d f64 = border(x, y, z)
+    c = rgb_mix(c, 0xF6EDD8, 1.0 - (fabs(d - 2.0) / 2.0))
+    c = rgb_mix(c, rgb_mix(0x5FA79B, sea, (0.0 - d) / 4.0), 0.5 - (d / 2.5))
+    c = rgb_mix(0x5A3A22, c, (z - 5.0) / 4.0)
+  } : { }
+  c = rgb_mix(c, 0xA9774A, (z - 92.0) / 3.0)
+  ^ rgb_mix(c, 0x4A2E1A, speck(x, y, z))
+}
+
+; Coffee: dark, with a lighter ring by the wall.
+@ brew (x f64, y f64, z f64) s64 {
+  $ r f64 = sqrt((x * x) + (y * y)) + (1.5 * noise3(x / 6.0, y / 6.0, 0.0, 4))
+  ^ rgb_mix(0x2A1409, 0x8A5526, (r - 32.0) / 5.0)
+}
+
+; A round pot shape: rounded bottom corner at z = low, widest just above it.
+@ pot (s *%Sdf, r f32, corner f32, low f32) s64 {
+  $ flat f32 = r - corner
+  $ ring s64 = s.sdf_move(s.sdf_torus(flat, corner), 0.0, 0.0, low)
+  $ floor s64 = s.sdf_move(s.sdf_cylinder(flat, corner), 0.0, 0.0, low)
+  $ side s64 = s.sdf_move(s.sdf_ellipsoid(r, r, 190.0), 0.0, 0.0, (low + corner) - 190.0)
+  $ band s64 = s.sdf_move(s.sdf_cylinder(60.0, 93.0 - (low + corner)), 0.0, 0.0, low + corner)
+  ^ s.sdf_union(s.sdf_union(ring, floor), s.sdf_inter(side, band))
+}
+
+; A smooth curve from a to d, pulled towards b and c on the way; t runs 0 to 1.
+@ curve (t f32, a f32, b f32, c f32, d f32) f32 {
+  $ u f32 = 1.0 - t
+  ^ ((u * u) * ((u * a) + ((3.0 * t) * b))) + ((t * t) * (((3.0 * u) * c) + (t * d)))
+}
+
+; One strand of the handle: a D-shaped curve, thicker where it meets the wall.
+@ strand (s *%Sdf, y f32) s64 {
+  $~ node s64 = 0
+  $~ px f32 = 38.0
+  $~ pz f32 = 80.0
+  $~ pr f32 = 5.6
+  * i 1 23 {
+    $ t f32 = f32(i) / 22.0
+    $ u f32 = 1.0 - t
+    $ x f32 = curve(t, 38.0, 84.0, 86.0, 39.0)
+    $ z f32 = curve(t, 80.0, 94.0, 34.0, 27.0)
+    $ r f32 = curve(t, 5.6, 3.4, 3.4, 5.6)
+    $ bit s64 = s.sdf_rcone(px, y, pz, x, y, z, pr, r)
+    ? i == 1 { node = bit } : { node = s.sdf_union(node, bit) }
+    px = x
+    pz = z
+    pr = r
+  }
+  ^ node
+}
+
+@ model (k *%Kiln) v {
+  $ s *%Sdf = &k.s
+  $ handle s64 = s.sdf_smooth(strand(s, -3.6), strand(s, 3.6), 3.0)
+  $ outside s64 = s.sdf_smooth(pot(s, 43.0, 16.0, 4.0), handle, 7.0)
+  ; cut the inside last, so the handle can't poke through, then round the lip
+  $ cup s64 = s.sdf_diff(outside, s.sdf_move(pot(s, 39.0, 13.0, 9.0), 0.0, 0.0, 0.1))
+  $ lip s64 = s.sdf_move(s.sdf_torus(37.8, 2.3), 0.0, 0.0, 90.4)
+  $ body s64 = k.solid("glazed mug", s.sdf_smooth(cup, lip, 2.5), k.paint(0xE9DCC0, 0.16), 1.85, 90000)
+  k.crease(body, 60.0)
+  k.tint(body, @glaze)
+
+  ; bare clay foot ring, hollow underneath
+  $ rim [16]f32 = [0.0, 3.0,  24.5, 3.0,  25.5, 0.6,  26.3, 0.0,  29.6, 0.0,  30.6, 0.8,  31.0, 6.5,  0.0, 6.5]
+  k.part("clay foot", mesh_lathe(&rim[0], 8, 96), k.paint(0xB07A50, 0.92))
+
+  ; the coffee's extra rings give its tint enough points
+  $ top [18]f32 = [0.0, 0.0,  37.6, 0.0,  37.6, 2.6,  36.5, 2.1,  35.0, 2.0,  33.0, 2.0,  31.0, 2.0,  28.0, 2.0,  0.0, 2.0]
+  $~ drink %Mesh = mesh_lathe(&top[0], 9, 96)
+  mesh_move(&drink, 0.0, 0.0, 78.0)
+  $ coffee s64 = k.part("coffee", drink, k.paint(0x2A1409, 0.12))
+  k.tint(coffee, @brew)
+}
