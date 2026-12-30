@@ -41,6 +41,10 @@ want "says what joins"   0 "nothing: every piece" -- "$k" build "$b/good.vibe" -
 want "says what floats"  0 "FLOATING: knob, nearest is block, 5.0 mm away" -- "$k" build "$b/floating.vibe" --out "$work"
 want "open mesh warned"  0 "is not closed"           -- "$k" build "$b/open.vibe" --out "$work"
 want "keeps all"         0 "8664 triangles"          -- "$k" build "$b/solid.vibe" --out "$work" --full
+rm -rf "$work/bare"
+want "no pictures"       0 "s for the file"          -- "$k" build "$b/good.vibe" --out "$work/bare" --large --no-pictures
+if [ "$(ls "$work/bare")" = "good.glb" ]; then echo "ok   writes only the .glb"
+else echo "FAIL writes only the .glb"; ls "$work/bare"; bad=1; fi
 
 # joins NAME EXIT_CODE TEXT LINE...: a model of a box and an open cup, and then these lines
 joins() {
@@ -89,7 +93,7 @@ echo "== the examples"
 validator=${KILN_GLTF_VALIDATOR:-$(command -v gltf_validator)}
 for f in "$home"/examples/*.vibe; do
     n=$(basename "$f" .vibe)
-    want "$n builds"               0 "  model  "      -- "$k" build "$f" --out "$work"
+    want "$n builds"               0 "  model  "      -- "$k" build "$f" --out "$work" --no-pictures
     want "$n.glb has true numbers" 0 "ok    $n.glb"   -- "$work/test_export" "$work" "$work/$n.glb"
     [ -z "$validator" ] || validate "$work/$n.glb"
 done

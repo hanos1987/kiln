@@ -11,7 +11,7 @@ $$ KC_FILE_MAX s64 = 1073741824  ; the largest file a run may write: 1 GB
 %KcPoll { fd s32, ev s16, rev s16 }
 %KcLimit { soft s64, hard s64 }
 %KcEnd { code s64, sig s64, late b }
-%KcOpts { file %Str, out %Str, secs s64, mem s64, cores s64, big b, full b }
+%KcOpts { file %Str, out %Str, secs s64, mem s64, cores s64, big b, full b, draw b }
 
 @ kc_usage () v {
   \print("kiln: make 3D models by writing small Vibe programs\n\n")
@@ -20,6 +20,7 @@ $$ KC_FILE_MAX s64 = 1073741824  ; the largest file a run may write: 1 GB
   \print("Options for build:\n")
   \print("  --out DIR      where the files go (default: out)\n")
   \print("  --large        also draw one large picture, 1024 x 1024\n")
+  \print("  --no-pictures  only the model file and the description, no pictures\n")
   \print("  --full         keep every triangle; without it, triangles that make no visible difference are joined\n")
   \print("  --time S       stop after S seconds (default 120)\n")
   \print("  --memory MB    the most memory a build may use (default 2048)\n")
@@ -154,7 +155,7 @@ $$ KC_FILE_MAX s64 = 1073741824  ; the largest file a run may write: 1 GB
 }
 
 @ kc_start (o *%KcOpts, exe %Str, name %Str) %KcEnd {
-  $~ av [6]%Str
+  $~ av [7]%Str
   av[0] = exe
   av[1] = o.out
   av[2] = name
@@ -167,7 +168,11 @@ $$ KC_FILE_MAX s64 = 1073741824  ; the largest file a run may write: 1 GB
   ? o.full {
     av[5] = "1"
   }
-  ^ kc_run(&av[0], 6, o)
+  av[6] = "1"
+  ? !o.draw {
+    av[6] = "0"
+  }
+  ^ kc_run(&av[0], 7, o)
 }
 
 @ kc_name_ok (s %Str) b {
@@ -259,13 +264,15 @@ $$ KC_FILE_MAX s64 = 1073741824  ; the largest file a run may write: 1 GB
     \eprint("kiln: there is no command called {}. Try: kiln help\n", arg(1))
     ^ 2
   }
-  $~ o %KcOpts = %KcOpts{ file: "", out: "out", secs: 120, mem: 2048, cores: 4, big: 0, full: 0 }
+  $~ o %KcOpts = %KcOpts{ file: "", out: "out", secs: 120, mem: 2048, cores: 4, big: 0, full: 0, draw: 1 }
   $~ i = 2
   * i < argc() {
     $ a %Str = arg(i)
     $ more b = ((i + 1) < argc())
     ? a == "--large" {
       o.big = 1
+    } : ? a == "--no-pictures" {
+      o.draw = 0
     } : ? a == "--full" {
       o.full = 1
     } : ? (a == "--out") && more {

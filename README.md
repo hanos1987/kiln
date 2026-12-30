@@ -102,6 +102,7 @@ A part that hangs in the air gets a line that starts with `FLOATING`. The distan
 |---|---|
 | `--out DIR` | puts the files in another folder |
 | `--large` | also draws one picture at 1024 x 1024 |
+| `--no-pictures` | writes only the `.glb` and prints the description, which is much quicker |
 | `--full` | keeps every triangle of a solid. Without it, Kiln joins triangles where the shape and color hardly change, for a smaller file |
 | `--time S` | stops the build after S seconds (120 unless you change it) |
 | `--memory MB` | sets the most memory it can use (2048 unless you change it) |

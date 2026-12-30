@@ -45,8 +45,8 @@
   ^ ok
 }
 
-; Kiln runs this with: the output folder, the name, 1 for the large picture, how many cores to use, and
-; 1 to keep every triangle.
+; Kiln runs this with: the output folder, the name, 1 for the large picture, how many cores to use,
+; 1 to keep every triangle, and 0 to draw no pictures.
 @! () s64 {
   ? argc() < 6 {
     \eprint("This is a Kiln model. Build it with: kiln build yourfile.vibe\n")
@@ -59,6 +59,7 @@
   $ workers s64 = max(1, min(64, sint(arg(4))))
   $~ k %Kiln = kiln_new()
   k.full = (arg(5) == "1")
+  $ draw b = ((argc() < 7) || (arg(6) != "0"))
   model(&k)
   * i 0 k.parts.n {
     kiln_thin(&k.parts.p[i])
@@ -90,6 +91,11 @@
   $ glb %Str = \fmt("{}/{}.glb", dir, name)
   ? glb_write(&k, glb) != 0 {
     kiln_stop(\fmt("could not write {}", glb))
+  }
+  ? !draw {
+    \print("  time       {.2} s to make the model, {.2} s for the file\n", f64(t1 - t0) / 1.0e9, f64(now_ns() - t1) / 1.0e9)
+    \print("  model      {}\n", glb)
+    ^ 0
   }
   $~ sc %RScene = scene_new(&k)
   $~ tr %RTree = rtree_new(&sc)

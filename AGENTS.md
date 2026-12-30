@@ -43,7 +43,7 @@ You should see a description of the mug in words, then `closed     3 of 3 parts`
    - Are the edges softened, and do the colors and the shine suit the material?
 6. Expect several rounds. The examples took about ten each.
 
-If you can't open pictures, say so to the person. Work from the description the build prints instead. [GUIDE.md](GUIDE.md#reading-the-description) explains each line. It doesn't cover color or shine, so ask them to look.
+If you can't open pictures, say so to the person. Work from the description the build prints instead. Add `--no-pictures` to save the time it takes to draw them, and leave it off for the last build so the person gets the picture. [GUIDE.md](GUIDE.md#reading-the-description) explains each line. It doesn't cover color or shine, so ask them to look.
 
 When you're done, give the person the picture and the path to the `.glb`, which opens in Blender. Tell them about anything that still looks off.
 
