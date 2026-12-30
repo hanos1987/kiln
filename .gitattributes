@@ -1,0 +1,5 @@
+# Text files keep Linux line endings on every system: a shell script with Windows ones does not run.
+* text=auto eol=lf
+# The Windows command reads its own file best with Windows line endings.
+*.cmd text eol=crlf
+*.png binary
