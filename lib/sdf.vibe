@@ -1,8 +1,8 @@
 ; sdf.vibe: solid shapes described by distance, joined, cut and blended, then turned into a mesh.
 ;
 ;   %Sdf                     a pool of nodes. Make one with sdf_new, free it with sdf_free.
-;   sdf_sphere sdf_box sdf_rbox sdf_cylinder sdf_cone        shapes, each returns a node id
-;   sdf_torus sdf_ellipsoid sdf_capsule sdf_rcone            more shapes
+;   sdf_sphere sdf_box sdf_rbox sdf_cylinder sdf_rcylinder   shapes, each returns a node id
+;   sdf_cone sdf_torus sdf_ellipsoid sdf_capsule sdf_rcone   more shapes
 ;   sdf_lathe sdf_lathe_m                                    a profile spun round Z (_m: with sharp corners)
 ;   sdf_union sdf_diff sdf_inter sdf_smooth                  combine two nodes (smooth: k is the blend in mm)
 ;   sdf_move sdf_rotate_x/y/z sdf_rotate_about               place one node
@@ -115,6 +115,12 @@ $$ SDF_SQUASH s64 = 25
   sdf_setp(s, id, 0, r)
   sdf_setp(s, id, 1, h / 2.0)
   ^ id
+}
+
+; a cylinder with its edges rounded by `edge` mm: a smaller one, grown by that much
+@ sdf_rcylinder (s *%Sdf, r f32, h f32, edge f32) s64 {
+  $ e f32 = sdf_fmin(edge, sdf_fmin(r, h / 2.0) * 0.99)
+  ^ s.sdf_move(s.sdf_offset(s.sdf_cylinder(r - e, h - (e * 2.0)), e), 0.0, 0.0, e)
 }
 
 ; a ring that sits on the floor (z=0), centered in x/y: it lies in the XY plane, so its center is

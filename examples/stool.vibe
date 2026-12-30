@@ -16,9 +16,7 @@
 @ model (k *%Kiln) v {
   $ wood s64 = k.paint(0xB07E4B, 0.55)
   $ s *%Sdf = &k.s
-  $ rz [12]f32 = [0.0, 0.0,  150.0, 0.0,  160.0, 10.0,  160.0, 24.0,  152.0, 32.0,  0.0, 32.0]
-  $ corner [6]u8 = [1, 1, 1, 1, 1, 1]
-  $ seat s64 = k.solid("seat", s.sdf_move(s.sdf_lathe_m(&rz[0], 6, &corner[0]), 0.0, 0.0, 418.0), wood, 3.0, 0)
+  $ seat s64 = k.solid("seat", s.sdf_move(s.sdf_rcylinder(160.0, 32.0, 9.0), 0.0, 0.0, 418.0), wood, 3.0, 0)
   k.tint(seat, @board)
 
   ; a tapered leg; the rings between its ends give the tint enough points

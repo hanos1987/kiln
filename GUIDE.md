@@ -56,7 +56,7 @@ Move them: `mesh_move(&m, x, y, z)`, `mesh_scale(&m, x, y, z)`, `mesh_rotate_x(&
 
 Build a tree of shapes from `$ s *%Sdf = &k.s`, then turn it into a part. Each call returns a shape's number, an `s64`: `$ a s64 = s.sdf_sphere(20.0)`. Use solids when pieces must melt together or be cut out.
 
-- Shapes: `s.sdf_sphere(r)`, `s.sdf_box(w, d, h)`, `s.sdf_rbox(w, d, h, r)`, `s.sdf_cylinder(r, h)`, `s.sdf_cone(r0, r1, h)`, `s.sdf_ellipsoid(rx, ry, rz)`, `s.sdf_torus(big, r)`, `s.sdf_capsule(ax, ay, az, bx, by, bz, r)`, `s.sdf_rcone(ax, ay, az, bx, by, bz, ra, rb)` (a limb that changes thickness).
+- Shapes: `s.sdf_sphere(r)`, `s.sdf_box(w, d, h)`, `s.sdf_rbox(w, d, h, r)`, `s.sdf_cylinder(r, h)`, `s.sdf_rcylinder(r, h, edge)` (its edges rounded by `edge` mm: a seat, a knob, a wheel), `s.sdf_cone(r0, r1, h)`, `s.sdf_ellipsoid(rx, ry, rz)`, `s.sdf_torus(big, r)`, `s.sdf_capsule(ax, ay, az, bx, by, bz, r)`, `s.sdf_rcone(ax, ay, az, bx, by, bz, ra, rb)` (a limb that changes thickness).
 - Spun: `s.sdf_lathe_m(&rz[0], n, &corner[0])` spins 2 to 16 r, z points round Z, from the axis at the bottom to the axis at the top. In the list `corner`, 1 keeps that point a corner and 0 rounds the line through it. A stool seat with beveled edges: `$ rz [12]f32 = [0.0, 0.0,  150.0, 0.0,  160.0, 10.0,  160.0, 26.0,  150.0, 36.0,  0.0, 36.0]` and `$ corner [6]u8 = [1, 1, 1, 1, 1, 1]`.
 - Join and cut: `s.sdf_union(a, b)`, `s.sdf_smooth(a, b, blend)`, `s.sdf_diff(a, b)` (a with b cut out), `s.sdf_inter(a, b)`.
 - Change: `s.sdf_move(a, x, y, z)`, `s.sdf_rotate_x(a, deg)`, `_y`, `_z`, `s.sdf_scale(a, k)`, `s.sdf_hollow(a, wall)`, `s.sdf_mirror_x(a)` (keeps the +X half and mirrors it), `s.sdf_noise(a, height, size, seed)` (bumps).
