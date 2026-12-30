@@ -1,0 +1,83 @@
+# Kiln's Linux build on a Windows computer (through WSL) and on a Mac (through a Linux container).
+# The mug must come out the same as on Linux.
+name: platforms-wsl
+on:
+  push:
+    branches: ["platforms/wsl**"]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - run: |
+          git clone -q https://github.com/hanos1987/vibe
+          git clone -q https://github.com/hanos1987/kiln
+          cd kiln
+          ./kiln build examples/mug.vibe
+          sha256sum out/mug.glb out/mug-sheet.png | tee out/sums.txt
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: { name: mug-linux, path: kiln/out/*.* }
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Install Ubuntu
+        shell: powershell
+        run: |
+          $env:WSL_UTF8 = "1"
+          wsl --install -d Ubuntu --no-launch
+          wsl -d Ubuntu -u root -- useradd -m -s /bin/bash friend
+          exit $LASTEXITCODE
+      - name: The steps a person types in the Ubuntu window
+        shell: powershell
+        run: |
+          $env:WSL_UTF8 = "1"
+          @'
+          set -eux
+          cd ~
+          git clone https://github.com/hanos1987/vibe
+          git clone https://github.com/hanos1987/kiln
+          cd kiln
+          time ./kiln build examples/mug.vibe
+          sha256sum out/mug.glb out/mug-sheet.png | tee out/sums.txt
+          mkdir -p "my models"
+          sed 's/$/\r/' examples/mug.vibe > "my models/mug.vibe"
+          ./kiln build "my models/mug.vibe" --out "my models/out"
+          cmp out/mug.glb "my models/out/mug.glb"
+          '@.Replace("`r","") | Set-Content -NoNewline -Encoding ascii C:\steps.sh
+          wsl -d Ubuntu -u friend -- bash /mnt/c/steps.sh
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          mkdir C:\mug | Out-Null
+          wsl -d Ubuntu -u root -- sh -c "cp /home/friend/kiln/out/*.* /mnt/c/mug/"
+          exit $LASTEXITCODE
+      - name: Kiln's own tests
+        shell: powershell
+        run: |
+          wsl -d Ubuntu -u friend -- bash -c "cd ~/kiln && sh tests/run.sh"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: { name: mug-windows-wsl, path: 'C:\mug' }
+  mac:
+    # only the Intel Mac computers can run a container here
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - name: A container app
+        run: |
+          brew install -q colima docker 2>&1 | tail -5
+          colima start --cpu 3 --memory 6 2>&1 | tail -5
+          docker version | head -20
+      - name: The steps a person types in Terminal
+        run: |
+          mkdir -p "$HOME/kiln-work"
+          docker run --rm --platform linux/amd64 -v "$HOME/kiln-work:/work" -w /work ubuntu:24.04 bash -c '
+            set -e
+            apt-get update -qq && apt-get install -qq -y git ca-certificates >/dev/null
+            git clone -q https://github.com/hanos1987/vibe
+            git clone -q https://github.com/hanos1987/kiln
+            cd kiln && ./kiln build examples/mug.vibe'
+          cd "$HOME/kiln-work/kiln/out" && shasum -a 256 mug.glb mug-sheet.png | tee sums.txt
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: { name: mug-mac-container, path: '~/kiln-work/kiln/out/*.*' }
