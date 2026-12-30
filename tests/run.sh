@@ -37,7 +37,38 @@ want "never ends"        1 "longer than 3 s"         -- "$k" build "$b/forever.v
 want "eats memory"       1 "MB"                      -- "$k" build "$b/hungry.vibe" --out "$work" --memory 256 --time 20
 want "no parts"          1 "no parts"                -- "$k" build "$b/empty.vibe" --out "$work"
 want "crash names line"  1 "crash.vibe:"             -- "$k" build "$b/crash.vibe" --out "$work"
+want "says what joins"   0 "nothing: every piece" -- "$k" build "$b/good.vibe" --out "$work"
+want "says what floats"  0 "FLOATING: knob, nearest is block, 5.0 mm away" -- "$k" build "$b/floating.vibe" --out "$work"
 want "open mesh warned"  0 "is not closed"           -- "$k" build "$b/open.vibe" --out "$work"
+
+# joins NAME EXIT_CODE TEXT LINE...: a model of a box and an open cup, and then these lines
+joins() {
+    name=$1; code=$2; text=$3; shift 3
+    f="$work/join-$(printf '%s' "$name" | tr ' ' '-').vibe"
+    cat > "$f" <<'END'
+<<"kiln.vibe"
+
+@ model (k *%Kiln) v {
+  $ red s64 = k.paint(0xC8412E, 0.4)
+  $ rz [12]f32 = [0.0, 0.0,  30.0, 0.0,  30.0, 60.0,  27.0, 60.0,  27.0, 5.0,  0.0, 5.0]
+  $ cup s64 = k.part("cup", mesh_lathe(&rz[0], 6, 64), red)
+  $ peg s64 = k.part("peg", mesh_cylinder(4.0, 20.0, 24), red)
+END
+    printf '  %s\n' "$@" >> "$f"
+    echo "}" >> "$f"
+    want "$name" "$code" "$text" -- "$k" build "$f" --out "$work"
+}
+joins "a join"            0 "nothing: every piece"         'k.place(k.bottom(peg, 0.0, 0.0), k.side(cup, 0.0, 0.5), SINK)'
+joins "misses the part"   1 'part "peg" has no surface 9.0 mm right'  'k.top(peg, 9.0, 0.0)'
+joins "no such part"      1 "there is no part number 7"    'k.side(7, 0.0, 0.5)'
+joins "height in mm"      1 'part "cup" goes from 0'       'k.side(cup, 0.0, 30.0)'
+joins "open part"         1 'part "lid" is open'           '$~ m %Mesh = mesh_box(9.0, 9.0, 9.0)' 'm.nt -= 1' 'k.side(k.part("lid", m, red), 0.0, 0.5)'
+joins "spot out of date"  1 'part "peg" has moved'         '$ s %Spot = k.top(peg, 0.0, 0.0)' 'k.place(k.bottom(peg, 0.0, 0.0), k.side(cup, 0.0, 0.5), SINK)' 'k.place(s, k.side(cup, 90.0, 0.5), SINK)'
+joins "onto itself"       1 'both spots are on part "peg"' 'k.place(k.bottom(peg, 0.0, 0.0), k.top(peg, 0.0, 0.0), SINK)'
+joins "bar inside out"    1 "can't leave \"cup\" that way"  'k.bar("rail", k.side(cup, 0.0, 0.5), k.side(cup, 180.0, 0.5), 2.0, 0.0, SINK, red)'
+joins "thin wall"         0 'the end of "peg" is not inside "cup"' 'k.place(k.bottom(peg, 0.0, 0.0), k.side(cup, 0.0, 0.5), 4.0)'
+joins "bar too wide"      0 'the end of "grip" is not inside "cup"' 'k.bar("grip", k.side(cup, 0.0, 0.8), k.side(cup, 0.0, 0.3), 9.0, 25.0, SINK, red)'
+joins "too few copies"    1 'part "peg" can be repeated'   'k.around(peg, cup, 1)'
 
 wait
 for f in "$here"/test_*.vibe; do

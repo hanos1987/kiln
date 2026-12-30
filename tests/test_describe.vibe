@@ -1,0 +1,284 @@
+; test_describe.vibe: models whose gaps, overlaps, symmetry and balance are known, checked against what
+; the description says. One line a check; exits 1 when any fails.
+<<"describe.vibe"
+<<"shapes.vibe"
+
+$~ td_bad s64 = 0
+
+@ td_say (name %Str, ok b) v {
+  ? ok {
+    \print("ok    {}\n", name)
+  } : {
+    \print("FAIL  {}\n", name)
+    td_bad += 1
+  }
+}
+
+@ td_near (name %Str, got f64, want f64, tol f64) v {
+  td_say(name, fabs(got - want) <= tol)
+  ? !(fabs(got - want) <= tol) {
+    \print("        got {}, wanted {}\n", got, want)
+  }
+}
+
+; the text must hold these words
+@ td_has (name %Str, text %Str, words %Str) v {
+  td_say(name, sfind(text, words) >= 0)
+  ? sfind(text, words) < 0 {
+    \print("        no \"{}\" in:\n{}\n", words, text)
+  }
+}
+
+; a box of w x d x h whose middle is at x, y and whose lowest point is at z
+@ td_box (w f32, e f32, h f32, x f32, y f32, z f32) %Mesh {
+  $~ m %Mesh = mesh_box(w, e, h)
+  mesh_move(&m, x, y, z)
+  ^ m
+}
+
+@ td_ball (r f32, x f32, y f32, z f32) %Mesh {
+  $~ m %Mesh = mesh_sphere(r, 64, 32)
+  mesh_move(&m, x, y, z)
+  ^ m
+}
+
+@ td_new () %Kiln {
+  $~ k %Kiln = kiln_new()
+  k.paint(0x808080, 0.5)
+  ^ k
+}
+
+; turn a mesh inside out
+@ td_flip (m *%Mesh) v {
+  * t 0 m.nt {
+    $ keep u32 = m.t[t * 3]
+    m.t[t * 3] = m.t[(t * 3) + 1]
+    m.t[(t * 3) + 1] = keep
+  }
+}
+
+; two boxes of 20 mm, the second moved so that its near face is `gap` from the first (below 0: into it)
+@ td_two (gap f32) %Ds {
+  $ k *%Kiln = *%Kiln(new(#%Kiln))
+  k' = td_new()
+  k.part("one", td_box(20.0, 20.0, 20.0, 0.0, 0.0, 0.0), 0)
+  k.part("two", td_box(20.0, 20.0, 20.0, 20.0 + gap, 0.0, 0.0), 0)
+  ^ ds_new(k)
+}
+
+@ td_meeting () v {
+  $~ a %Ds = td_two(3.0)
+  $ at %Str = ds_text(&a)
+  td_near("3 mm gap measured", a.clumps.p[0].gap, 3.0, 0.0001)
+  td_has("3 mm gap told", at, "one (3.0 mm from two)")
+  td_has("3 mm gap is not near", at, "no two parts come within 2 mm")
+  $~ c %Ds = td_two(1.5)
+  td_has("1.5 mm gap", ds_text(&c), "one: gap of 1.5 mm to two")
+  $~ e %Ds = td_two(0.0)
+  $ et %Str = ds_text(&e)
+  td_has("touching", et, "one: touches two")
+  td_has("touching is joined", et, "nothing: every piece is joined")
+  $~ f %Ds = td_two(-2.0)
+  td_near("2 mm overlap measured", f.meets.p[0].hi, 2.0, 0.05)
+  td_has("2 mm overlap told", ds_text(&f), "one: overlaps two by about 2.0 mm")
+  ; two 20 mm boxes that share 2 mm: the shared part is not counted twice, so the middle is the middle
+  td_near("shared space, middle", f.clumps.p[0].c[0], 9.0, 0.001)
+
+  ; crossed rods: no corner of either is near the other
+  $~ k %Kiln = td_new()
+  k.part("long", td_box(200.0, 4.0, 4.0, 13.0, 0.0, 0.0), 0)
+  k.part("over", td_box(4.0, 200.0, 4.0, 0.0, 7.0, 5.0), 0)
+  $~ x %Ds = ds_new(&k)
+  td_near("crossed rods, 1 mm gap", x.meets.p[0].gap, 1.0, 0.0001)
+  td_has("rod above is floating", ds_text(&x), "FLOATING: over, nearest is long, 1.0 mm away")
+  $~ k2 %Kiln = td_new()
+  k2.part("long", td_box(200.0, 4.0, 4.0, 13.0, 0.0, 0.0), 0)
+  k2.part("over", td_box(4.0, 200.0, 4.0, 0.0, 7.0, 3.0), 0)
+  $~ y %Ds = ds_new(&k2)
+  td_near("crossed rods, 1 mm overlap", y.meets.p[0].hi, 1.0, 0.05)
+
+  ; balls: the gap and the overlap of true spheres, within the flatness of the triangles
+  $~ k3 %Kiln = td_new()
+  k3.part("left", td_ball(10.0, 0.0, 0.0, 0.0), 0)
+  k3.part("right", td_ball(10.0, 17.0, 0.0, 0.0), 0)
+  k3.part("far", td_ball(10.0, 38.0, 0.0, 0.0), 0)
+  $~ z %Ds = ds_new(&k3)
+  td_near("balls 3 mm into each other", z.meets.p[0].hi, 3.0, 0.1)
+  td_near("balls 1 mm apart", z.meets.p[1].gap, 1.0, 0.03)
+
+  ; the same box twice, and a ball wholly inside a solid box
+  $~ k4 %Kiln = td_new()
+  k4.part("same", td_box(20.0, 20.0, 20.0, 0.0, 0.0, 0.0), 0)
+  k4.part("again", td_box(20.0, 20.0, 20.0, 0.0, 0.0, 0.0), 0)
+  k4.part("hidden", td_ball(4.0, 0.0, 0.0, 6.0), 0)
+  $~ w %Ds = ds_new(&k4)
+  $ wt %Str = ds_text(&w)
+  td_has("the same box twice", wt, "same: overlaps again (they fill the same space: is one shape there twice?)")
+  ; the ball's deepest points are the ones toward the box's corners
+  td_near("a ball inside a solid, depth", w.meets.p[1].hi, 10.0 - (4.0 / sqrt(3.0)), 0.1)
+  td_has("a ball inside a solid", wt, "(one is wholly inside the other)")
+  td_near("three in one place, middle", w.clumps.p[0].c[2], 10.0, 0.001)
+}
+
+@ td_floating () v {
+  $~ k %Kiln = td_new()
+  k.part("table", td_box(60.0, 60.0, 10.0, 0.0, 0.0, 0.0), 0)
+  k.part("ball", td_ball(5.0, 0.0, 0.0, 22.0), 0)
+  $~ a %Ds = ds_new(&k)
+  $ at %Str = ds_text(&a)
+  td_has("floating ball", at, "FLOATING: ball, nearest is table, 12.0 mm away. Middle at (0.0 0.0 27.0), 22.0 mm above the floor")
+  td_say("the table is not floating", sfind(at, "FLOATING: table") < 0)
+
+  ; one mesh of three pegs, one of which stops 4 mm above the table
+  $~ k2 %Kiln = td_new()
+  k2.part("table", td_box(60.0, 60.0, 10.0, 0.0, 0.0, 0.0), 0)
+  $~ pegs %Mesh = td_box(4.0, 4.0, 20.0, -20.0, 0.0, 9.0)
+  $~ p2 %Mesh = td_box(4.0, 4.0, 20.0, 0.0, 0.0, 9.0)
+  $~ p3 %Mesh = td_box(4.0, 4.0, 20.0, 20.0, 0.0, 14.0)
+  mesh_append(&pegs, &p2)
+  mesh_append(&pegs, &p3)
+  k2.part("pegs", pegs, 0)
+  $~ c %Ds = ds_new(&k2)
+  $ ct %Str = ds_text(&c)
+  td_has("floating piece of a part", ct, "FLOATING: 1 of the 3 pieces of pegs, nearest is table, 4.0 mm away")
+  td_has("pieces counted", ct, "3 pieces")
+
+  ; the same, but only 1 mm short
+  $~ k3 %Kiln = td_new()
+  k3.part("table", td_box(60.0, 60.0, 10.0, 0.0, 0.0, 0.0), 0)
+  $~ legs %Mesh = td_box(4.0, 4.0, 20.0, -20.0, 0.0, 9.0)
+  mesh_append(&legs, &p2)
+  mesh_move(&p3, 0.0, 0.0, -3.0)
+  mesh_append(&legs, &p3)
+  k3.part("pegs", legs, 0)
+  $~ e %Ds = ds_new(&k3)
+  td_has("a piece that misses", ds_text(&e), "FLOATING: 1 of the 3 pieces of pegs, nearest is table, 1.0 mm away")
+
+  ; a ball that hangs in an open cup: 10 mm above its bottom, 20 mm from the wall
+  $~ k6 %Kiln = td_new()
+  $ cup [12]f32 = [0.0, 0.0, 35.0, 0.0, 35.0, 60.0, 30.0, 60.0, 30.0, 5.0, 0.0, 5.0]
+  k6.part("cup", mesh_lathe(&cup[0], 6, 64), 0)
+  k6.part("ball", td_ball(10.0, 0.0, 0.0, 15.0), 0)
+  $~ h %Ds = ds_new(&k6)
+  td_has("a ball in an open cup", ds_text(&h), "FLOATING: ball, nearest is cup, 10.0 mm away")
+
+  ; a ball in the hollow of a closed box touches nothing; the box counts as hollow in the balance
+  $~ k4 %Kiln = td_new()
+  $~ shell %Mesh = td_box(40.0, 40.0, 40.0, 0.0, 0.0, 0.0)
+  $~ inner %Mesh = td_box(30.0, 30.0, 30.0, 0.0, 0.0, 8.0)
+  td_flip(&inner)
+  mesh_append(&shell, &inner)
+  k4.part("shell", shell, 0)
+  k4.part("ball", td_ball(5.0, 0.0, 0.0, 18.0), 0)
+  $~ f %Ds = ds_new(&k4)
+  td_say("a hollow box is one piece", f.groups.p[0].np == 1)
+  td_near("volume of the hollow box", f.pieces.p[0].m[3], 37000.0, 0.01)
+  td_near("middle of the hollow box", f.clumps.p[0].c[2], ((64000.0 * 20.0) - (27000.0 * 23.0)) / 37000.0, 0.001)
+  td_has("a ball inside a hollow box", ds_text(&f), "FLOATING: ball, nearest is shell, 10.0 mm away")
+
+  ; two joined parts in the air are one thing
+  $~ k5 %Kiln = td_new()
+  k5.part("table", td_box(60.0, 60.0, 10.0, 0.0, 0.0, 0.0), 0)
+  k5.part("lamp", td_box(10.0, 10.0, 10.0, 0.0, 0.0, 30.0), 0)
+  k5.part("shade", td_box(20.0, 20.0, 10.0, 0.0, 0.0, 39.0), 0)
+  $~ g %Ds = ds_new(&k5)
+  td_has("a floating pair", ds_text(&g), "FLOATING: lamp, shade (joined together), nearest is table, 20.0 mm away")
+}
+
+@ td_mirror () v {
+  $~ k %Kiln = td_new()
+  k.part("block", td_box(40.0, 40.0, 40.0, 0.0, 0.0, 0.0), 0)
+  k.part("ear", td_box(10.0, 10.0, 10.0, -15.0, 0.0, 40.0), 0)
+  k.part("ear", td_box(10.0, 10.0, 10.0, 15.0, 0.0, 40.0), 0)
+  $~ a %Ds = ds_new(&k)
+  $ at %Str = ds_text(&a)
+  td_has("a symmetric model", at, "100% of the surface")
+  td_has("parts of one name and size share a line", at, "ear x2")
+  ; one ear only: five of its faces have no partner, but for a strip of 0.5 mm (1% of 50) at the bottom
+  $~ k2 %Kiln = td_new()
+  k2.part("block", td_box(40.0, 40.0, 40.0, 0.0, 0.0, 0.0), 0)
+  k2.part("ear", td_box(10.0, 10.0, 10.0, 15.0, 0.0, 40.0), 0)
+  $~ c %Ds = ds_new(&k2)
+  td_near("one ear", c.same, 1.0 - (480.0 / 10200.0), 0.005)
+  td_has("one ear is the odd part", ds_text(&c), "No match: 80% of ear")
+  $~ k3 %Kiln = td_new()
+  k3.part("block", td_box(40.0, 40.0, 40.0, 30.0, 0.0, 0.0), 0)
+  $~ e %Ds = ds_new(&k3)
+  td_has("a model off to one side", ds_text(&e), "its middle is at x = 30.0, and mirrored there 100% matches")
+}
+
+; three 10 mm cubes on each other, each moved by dx, dy from the one below
+@ td_stack (dx f32, dy f32) %Ds {
+  $ k *%Kiln = *%Kiln(new(#%Kiln))
+  k' = td_new()
+  * i 0 3 {
+    k.part("cube", td_box(10.0, 10.0, 10.0, dx * f32(i), dy * f32(i), 10.0 * f32(i)), 0)
+  }
+  ^ ds_new(k)
+}
+
+@ td_balance () v {
+  $~ a %Ds = td_stack(3.0, 0.0)
+  $ at %Str = ds_text(&a)
+  td_near("leaning stack, margin", a.clumps.p[0].margin, 2.0, 0.001)
+  td_has("leaning stack stands", at, "stands. Smallest margin 2.0 mm, toward the right (+X); it tips there at 8 degrees")
+  td_near("leaning stack, height of the middle", a.clumps.p[0].c[2], 15.0, 0.001)
+  $~ c %Ds = td_stack(6.0, 0.0)
+  td_has("stack tips right", ds_text(&c), "tips toward the right (+X): the center of mass is 1.0 mm past")
+  $~ e %Ds = td_stack(-6.0, 0.0)
+  td_has("stack tips left", ds_text(&e), "tips toward the left (-X)")
+  $~ f %Ds = td_stack(0.0, -6.0)
+  td_has("stack tips to the front", ds_text(&f), "tips toward the front (-Y)")
+  $~ g %Ds = td_stack(0.0, 6.0)
+  td_has("stack tips to the back", ds_text(&g), "tips toward the back (+Y)")
+
+  ; an inside-out box weighs the same; an open one is left out
+  $~ k %Kiln = td_new()
+  $~ m %Mesh = td_box(10.0, 20.0, 30.0, 0.0, 0.0, 0.0)
+  td_flip(&m)
+  k.part("turned", m, 0)
+  $~ lid %Mesh = td_box(10.0, 20.0, 5.0, 0.0, 0.0, 29.0)
+  lid.nt -= 1
+  k.part("open", lid, 0)
+  $~ h %Ds = ds_new(&k)
+  td_near("inside-out box, volume", -h.pieces.p[0].m[3], 6000.0, 0.01)
+  td_near("inside-out box, middle", h.clumps.p[0].c[2], 15.0, 0.001)
+  td_has("open part left out", ds_text(&h), "leaving out pieces that are not closed: 1")
+  ; a ball stands only by the grace of the 0.5 mm
+  $~ k2 %Kiln = td_new()
+  k2.part("ball", td_ball(20.0, 0.0, 0.0, 0.0), 0)
+  $~ i %Ds = ds_new(&k2)
+  td_has("a ball may rock", ds_text(&i), "may rock")
+}
+
+; more pieces than Kiln compares: it says so, and still gives the sizes and the symmetry
+@ td_many () v {
+  $~ k %Kiln = td_new()
+  $~ all %Mesh = mesh_new()
+  * i 0 10001 {
+    $~ bit %Mesh = td_box(1.0, 1.0, 1.0, 4.0 * f32((i % 101) - 50), 4.0 * f32(i / 101), 0.0)
+    mesh_append(&all, &bit)
+    mesh_free(&bit)
+  }
+  k.part("bits", all, 0)
+  $~ a %Ds = ds_new(&k)
+  $ at %Str = ds_text(&a)
+  td_has("too many pieces, size", at, "10001 pieces")
+  td_has("too many pieces, told", at, "skipped    too many pieces")
+  td_has("too many pieces, symmetry", at, "left-right 100%")
+  td_say("too many pieces, no verdict", (sfind(at, "floating") < 0) && (sfind(at, "balance  ") < 0))
+}
+
+@! () s64 {
+  td_meeting()
+  td_floating()
+  td_mirror()
+  td_balance()
+  td_many()
+  ? td_bad > 0 {
+    \print("{} checks failed\n", td_bad)
+    ^ 1
+  }
+  \print("all description checks passed\n")
+  ^ 0
+}

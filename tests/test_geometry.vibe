@@ -83,6 +83,9 @@ $~ tg_bad s64 = 0
   $~ s %Sdf = sdf_new()
   tg_shape("solid ball", sdf_solid(&s, sdf_sphere(&s, 10.0), 0.5), 20.0, 20.0, 20.0, 0.0, 0.1, 4188.8, 0.01)
   tg_shape("solid box, turned", sdf_solid(&s, sdf_rotate_z(&s, sdf_box(&s, 30.0, 20.0, 10.0), 90.0), 0.5), 20.0, 30.0, 10.0, 0.0, 0.1, 6000.0, 0.01)
+  ; rounding by 2 mm grows a cylinder r 8, h 16: 3216.99 + (1206.37 * 2) + (129.22 * 4) + 33.51 mm3
+  tg_shape("solid cylinder, rounded edges", sdf_solid(&s, sdf_rcylinder(&s, 10.0, 20.0, 2.0), 0.5), 20.0, 20.0, 20.0, 0.0, 0.1, 6180.1, 0.005)
+  tg_shape("rounding too big for the cylinder", sdf_solid(&s, sdf_rcylinder(&s, 10.0, 20.0, 50.0), 0.5), 20.0, 20.0, 20.0, 0.0, 0.1, 4188.8, 0.02)
   $ ab s64 = sdf_union(&s, sdf_box(&s, 20.0, 20.0, 10.0), sdf_move(&s, sdf_cylinder(&s, 5.0, 30.0), 0.0, 0.0, 5.0))
   tg_shape("solid union", sdf_solid(&s, ab, 0.7), 20.0, 20.0, 35.0, 0.0, 0.1, 5963.5, 0.01)
   $ hole s64 = sdf_diff(&s, sdf_box(&s, 30.0, 30.0, 10.0), sdf_move(&s, sdf_cylinder(&s, 8.0, 30.0), 0.0, 0.0, -5.0))

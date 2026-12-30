@@ -1,0 +1,32 @@
+<<"kiln.vibe"
+
+; A wooden stool, 450 mm high. Only the seat's height is typed in: the rest is placed by where it joins.
+
+; wood grain that runs along z
+@ grain (x f64, y f64, z f64) s64 {
+  $ wave f64 = 3.0 * noise3(x / 14.0, y / 14.0, z / 160.0, 3)
+  ^ rgb_mix(0x9A6A3C, 0xC0905A, 0.5 + (0.5 * sin((sqrt((x * x) + (y * y)) / 1.6) + wave)))
+}
+
+; the seat's grain runs from left to right
+@ board (x f64, y f64, z f64) s64 {
+  ^ grain(y, z - 340.0, x)
+}
+
+@ model (k *%Kiln) v {
+  $ wood s64 = k.paint(0xB07E4B, 0.55)
+  $ s *%Sdf = &k.s
+  $ seat s64 = k.solid("seat", s.sdf_move(s.sdf_rcylinder(160.0, 32.0, 9.0), 0.0, 0.0, 418.0), wood, 3.0, 0)
+  k.tint(seat, @board)
+
+  ; a tapered leg; the rings between its ends give the tint enough points
+  $ taper [22]f32 = [0.0, 0.0,  11.5, 0.0,  13.0, 1.5,  13.8, 60.0,  14.6, 120.0,  15.4, 180.0,  16.2, 240.0,  17.0, 300.0,  17.8, 360.0,  18.6, 420.0,  0.0, 420.0]
+  $ leg s64 = k.part("leg", mesh_lathe(&taper[0], 11, 40), wood)
+  k.tint(leg, @grain)
+  k.place(k.top(leg, 0.0, 0.0), k.bottom(seat, 85.0, 85.0), 2.0)
+  $ next s64 = k.around(leg, seat, 4)
+
+  ; a rail from the first leg to the next one, then the other three
+  $ rail s64 = k.bar("rail", k.side(leg, 180.0, 0.4), k.side(next, 0.0, 0.4), 9.0, 0.0, 4.0, wood)
+  k.around(rail, seat, 4)
+}

@@ -1,4 +1,4 @@
-# Text files keep Linux line endings on every system: a shell script with Windows ones does not run.
+# Windows git may turn line endings into CRLF, and then ./kiln will not start. Keep them as they are.
 * text=auto eol=lf
 # The Windows command reads its own file best with Windows line endings.
 *.cmd text eol=crlf

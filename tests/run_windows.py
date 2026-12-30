@@ -16,6 +16,7 @@ on Windows the programs run through Wine, and what Wine cannot do is reported as
 import argparse
 import hashlib
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -89,6 +90,17 @@ def read(path):
         return fh.read()
 
 
+def join_cases():
+    """The joins cases of run.sh: the model they start from, and a name, exit code, text and lines of each."""
+    text = read(os.path.join(HOME, "tests", "run.sh")).decode("utf-8")
+    model = text.split("<<'END'\n", 1)[1].split("\nEND\n", 1)[0]
+    cases = [shlex.split(line)[1:] for line in text.splitlines() if line.startswith("joins ")]
+    if not cases:
+        raise ValueError("no joins cases in run.sh")
+    return [(name, model + "\n" + "".join("  %s\n" % x for x in lines) + "}\n", int(code), want)
+            for name, code, want, *lines in cases]
+
+
 class Tests:
     def __init__(self, vibec):
         self.vibec = win(vibec)
@@ -102,6 +114,11 @@ class Tests:
         """Build tests/bad/NAME.vibe, which must end with that code and print that text."""
         path = win(os.path.join(BAD, name + ".vibe"))
         return check(*self.kiln("build", path, "--out", win(WORK), *more), code, text)
+
+    def join(self, name, source, code, text):
+        path = os.path.join(WORK, "join-%s.vibe" % name.replace(" ", "-"))
+        write(path, source.encode("utf-8"))
+        return check(*self.kiln("build", win(path), "--out", win(WORK)), code, text)
 
     def program(self, name):
         """Build and run tests/NAME.vibe, a test that says itself whether all is well."""
@@ -215,8 +232,10 @@ def main():
         ("eats memory", lambda: t.bad("hungry", 1, "MB", "--memory", "256", "--time", "20")),
         ("no parts", lambda: t.bad("empty", 1, "no parts")),
         ("crash names line", lambda: t.bad("crash", 1, "crash.vibe:")),
+        ("says what joins", lambda: t.bad("good", 0, "nothing: every piece", "--out", win(os.path.join(WORK, "joined")))),
+        ("says what floats", lambda: t.bad("floating", 0, "FLOATING: knob, nearest is block, 5.0 mm away")),
         ("open mesh warned", lambda: t.bad("open", 0, "is not closed")),
-    ] + [(name, lambda name=name: t.program(name)) for name in programs]
+    ] + [(case[0], lambda case=case: t.join(*case)) for case in join_cases()] + [(name, lambda name=name: t.program(name)) for name in programs]
     skip = {} if WINDOWS else {"eats memory": "Wine does not keep a program to its memory limit"}
 
     def one(job):

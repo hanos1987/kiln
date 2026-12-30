@@ -215,11 +215,12 @@
     $ anrm s64 = glb_view(&vw, &ac, &na, at1, n * 12, n, 1, &lo[0], &hi[0])
     $~ acol = -1
     ? p.has_tint {
+      $ own *f32 = kiln_own(p)
       $ at2 s64 = bin.n
       * j 0 n {
         $ v s64 = (g.src.p[j] * 3)
         $~ c [3]f32
-        kiln_color(k, p, f64(m.v[v]), f64(m.v[v + 1]), f64(m.v[v + 2]), &c[0])
+        kiln_color(k, p, f64(own[v]), f64(own[v + 1]), f64(own[v + 2]), &c[0])
         glb_u16(&bin, f64(c[0]))
         glb_u16(&bin, f64(c[1]))
         glb_u16(&bin, f64(c[2]))

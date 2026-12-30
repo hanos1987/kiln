@@ -1,14 +1,26 @@
 # Kiln
 
-Kiln makes 3D models from small programs. You write a few lines of [VIBE](https://github.com/hanos1987/vibe) that say which shapes to use, where they go and how they're painted. Kiln builds the model, draws pictures of it from five sides, and saves a `.glb` file that you can open in Blender or a web viewer.
+Kiln makes 3D models from small programs. You write a few lines of [VIBE](https://github.com/hanos1987/vibe) that say which shapes to use, where they go and how they're painted. Kiln builds the model, draws pictures of it from five sides, describes it in words, and saves a `.glb` file that you can open in Blender or a web viewer.
 
-You can write the programs yourself, or give [GUIDE.md](GUIDE.md) to an AI and ask it for a model.
+You can write the programs yourself, or have an AI do it.
 
 ![The picture sheet Kiln drew for the mug example](docs/mug-sheet.png)
 
-## Install
+## Give this to your AI agent
 
-You need Linux on a 64-bit Intel or AMD processor (x86-64), and `git`. Put the two folders next to each other:
+If you use an AI agent that can run commands on your computer, paste this and change the last few words:
+
+```text
+Clone https://github.com/hanos1987/vibe and https://github.com/hanos1987/kiln next to each other in this folder, read kiln/AGENTS.md and follow it, build the mug example and show me the picture, then make me a 3D model of a wooden stool.
+```
+
+[AGENTS.md](AGENTS.md) tells the agent how to check your computer, build a model, look at the picture and improve it. It's told to ask you before it installs anything. On Windows there are a few steps you'll have to do by hand the first time, and the agent will explain them.
+
+## Install it yourself
+
+You need a 64-bit Intel or AMD processor (x86-64) and `git`, on Linux or on Windows with Ubuntu through WSL. For Windows, do [these steps](AGENTS.md#windows) first, then type everything in the Ubuntu window, starting with `cd ~`.
+
+Put the two folders next to each other:
 
 ```sh
 git clone https://github.com/hanos1987/vibe
@@ -19,7 +31,7 @@ cd kiln
 
 The first run also builds the VIBE compiler and the `kiln` command, so it takes a little longer.
 
-You'll get two files in the `out` folder:
+It prints a description of the mug in words, and you'll get two files in the `out` folder:
 
 - `mug.glb` is the model.
 - `mug-sheet.png` is the sheet of pictures.
@@ -33,6 +45,7 @@ If VIBE is somewhere else, set `KILN_VIBEC` to the full path of its `vibec` file
 | [mug.vibe](examples/mug.vibe) | a cup and handle melted into one shape, with a dripping two-color glaze |
 | [lantern.vibe](examples/lantern.vibe) | spun brass parts, bent wire, and a candle flame that gives light |
 | [dragon.vibe](examples/dragon.vibe) | a toy creature blended from simple round shapes |
+| [stool.vibe](examples/stool.vibe) | legs and rails placed by where they join |
 
 ![The picture sheet for the lantern example](docs/lantern-sheet.png)
 
@@ -64,11 +77,24 @@ Then run `./kiln build block.vibe`.
 
 Sizes are in millimeters, and up is +Z. [GUIDE.md](GUIDE.md) lists the shapes and paints on one page.
 
-## Using an AI
+You don't have to work out where parts meet. `k.place(k.bottom(knob, 0.0, 0.0), k.side(cup, 0.0, 0.5), SINK)` puts a knob on the side of a cup, halfway up, and sinks it 1 mm into the surface. Other calls make a handle between two spots, repeat a part round a circle and mirror it. See [Joining parts](GUIDE.md#joining-parts).
 
-Give it `GUIDE.md` and one file from `examples`, then say what you want: "Write a Kiln program for a wooden stool." Save its answer as a `.vibe` file and build it. If there's an error or the picture looks wrong, paste the error or show it the sheet and ask for a fix.
+## Using an AI chat
+
+If your AI can't run commands, give it `GUIDE.md` and one file from `examples`, then say what you want: "Write a Kiln program for a wooden stool." Save its answer as a `.vibe` file and build it. If there's an error or the picture looks wrong, paste the error or the description, or show it the sheet, and ask for a fix.
 
 Read a program before you run it, as you would any script from the internet. Kiln limits the time, memory and file size a build can use, but the program can still read and change your files.
+
+## The description
+
+Not every AI can see pictures, so each build also says in words what it made: the size and place of each part, which parts overlap, touch or miss each other and by how many millimeters, how well left matches right, and whether the model would stand or tip over. These lines are from the lantern:
+
+```text
+  meets      dish: overlaps candle by about 2.0 mm
+  floating   nothing: every piece is joined, directly or through others, to one on the floor
+```
+
+A part that hangs in the air gets a line that starts with `FLOATING`. The distances are measured between the surfaces themselves. The depth of an overlap is a close estimate. The balance check takes every part as the same solid material. [GUIDE.md](GUIDE.md) explains each line.
 
 ## Options
 
@@ -82,7 +108,7 @@ Read a program before you run it, as you would any script from the internet. Kil
 
 ## What doesn't work yet
 
-- It only runs on Linux on x86-64.
+- It runs on Linux on x86-64, and on Windows inside Ubuntu (WSL). There's no Mac or ARM version yet.
 - It only saves `.glb` files.
 - There are no picture textures. A color can change from place to place (`k.tint`), but it's stored on the model's points, so fine detail needs more triangles.
 - Models don't move. There are no bones or animation.
