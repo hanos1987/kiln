@@ -232,6 +232,7 @@ $$ SINK f64 = 1.0
   $ by %JnV = jn_add(goal, jn_get(m.v, n), -1.0)
   m.nv = n
   mesh_move(m, f32(by.x), f32(by.y), f32(by.z))
+  kiln_real(p.name, m)
   p.moves += 1
   jn_buried(k, p.name, &c, goal)
 }

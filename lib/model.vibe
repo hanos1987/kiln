@@ -74,6 +74,16 @@
   ^ 0xFFFFFF
 }
 
+; stop when a point is nowhere, as after a division by zero
+@ kiln_real (name %Str, m *%Mesh) v {
+  * i 0 (m.nv * 3) {
+    $ x f64 = f64(m.v[i])
+    ? !((x > -1.0e7) && (x < 1.0e7)) {
+      kiln_stop(\fmt("part \"{}\" has a point that is not a sensible number (bigger than 10 km, or a bad sum)", name))
+    }
+  }
+}
+
 @ part (k *%Kiln, name %Str, m %Mesh, pt s64) s64 {
   ? (pt < 0) || (pt >= k.paints.n) {
     kiln_stop(\fmt("part \"{}\" uses paint number {}, which does not exist", name, pt))
@@ -81,12 +91,7 @@
   ? m.nt == 0 {
     kiln_stop(\fmt("part \"{}\" has no triangles", name))
   }
-  * i 0 (m.nv * 3) {
-    $ x f64 = f64(m.v[i])
-    ? !((x > -1.0e7) && (x < 1.0e7)) {
-      kiln_stop(\fmt("part \"{}\" has a point that is not a sensible number (bigger than 10 km, or a bad sum)", name))
-    }
-  }
+  kiln_real(name, &m)
   $ p %Part = %Part{ name: name, m: m, paint: pt, crease: 35.0, tint: @kiln_no_tint, has_tint: 0, own: *f32(0), moves: 0, thin: 0 }
   vpush(&k.parts, p)
   ^ (k.parts.n - 1)

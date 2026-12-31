@@ -70,6 +70,8 @@ joins "height in mm"      1 'part "cup" goes from 0'       'k.side(cup, 0.0, 30.
 joins "open part"         1 'part "lid" is open'           '$~ m %Mesh = mesh_box(9.0, 9.0, 9.0)' 'm.nt -= 1' 'k.side(k.part("lid", m, red), 0.0, 0.5)'
 joins "spot out of date"  1 'part "peg" has moved'         '$ s %Spot = k.top(peg, 0.0, 0.0)' 'k.place(k.bottom(peg, 0.0, 0.0), k.side(cup, 0.0, 0.5), SINK)' 'k.place(s, k.side(cup, 90.0, 0.5), SINK)'
 joins "onto itself"       1 'both spots are on part "peg"' 'k.place(k.bottom(peg, 0.0, 0.0), k.top(peg, 0.0, 0.0), SINK)'
+joins "sunk without end"  1 'part "peg" has a point that is not a sensible number' '$~ none = 0.0' 'k.place(k.bottom(peg, 0.0, 0.0), k.side(cup, 0.0, 0.5), 1.0 / none)'
+joins "sunk by no number" 1 'part "peg" has a point that is not a sensible number' '$~ none = 0.0' 'k.place(k.bottom(peg, 0.0, 0.0), k.side(cup, 0.0, 0.5), none / none)'
 joins "bar inside out"    1 "can't leave \"cup\" that way"  'k.bar("rail", k.side(cup, 0.0, 0.5), k.side(cup, 180.0, 0.5), 2.0, 0.0, SINK, red)'
 joins "thin wall"         0 'the end of "peg" is not inside "cup"' 'k.place(k.bottom(peg, 0.0, 0.0), k.side(cup, 0.0, 0.5), 4.0)'
 joins "bar too wide"      0 'the end of "grip" is not inside "cup"' 'k.bar("grip", k.side(cup, 0.0, 0.8), k.side(cup, 0.0, 0.3), 9.0, 25.0, SINK, red)'
