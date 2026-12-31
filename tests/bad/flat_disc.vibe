@@ -1,0 +1,5 @@
+<<"kiln.vibe"
+
+@ model (k *%Kiln) v {
+  k.part("disc", mesh_cylinder(8.0, 0.0, 24), k.paint(0x55BBAA, 0.5))
+}

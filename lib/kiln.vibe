@@ -26,25 +26,34 @@
 <<"sheet.vibe"
 <<"describe.vibe"
 
+; Find a triangle with area, even a tiny one, and a corner off its plane.
+@ kiln_thickness (p *%Part) v {
+  * i 0 p.m.nt {
+    $ a %JnV = jn_get(p.m.v, s64(p.m.t[i * 3]))
+    $ u %JnV = jn_add(jn_get(p.m.v, s64(p.m.t[(i * 3) + 1])), a, -1.0)
+    $ w %JnV = jn_add(jn_get(p.m.v, s64(p.m.t[(i * 3) + 2])), a, -1.0)
+    $ n %JnV = jn_cross(u, w)
+    ? jn_dot(n, n) > 0.0 {
+      * j 0 (p.m.nt * 3) {
+        $ d %JnV = jn_add(jn_get(p.m.v, s64(p.m.t[j])), a, -1.0)
+        ; Allow for rounding when a part turns and its f32 coordinates cancel in the dot product.
+        $ scale f64 = fabs(n.x * d.x) + fabs(n.y * d.y) + fabs(n.z * d.z)
+        ? fabs(jn_dot(n, d)) > (1.0e-6 * scale) {
+          ^
+        }
+      }
+      kiln_stop(\fmt("part \"{}\" is flat. Give it a positive thickness", p.name))
+    }
+  }
+  kiln_stop(\fmt("part \"{}\" has no surface. Use a positive radius or size and at least one triangle with area", p.name))
+}
+
 ; check one part; a broken one gets a warning line. Returns 1 when the part is sound.
 @ kiln_check (p *%Part) b {
   $ c %MeshCheck = mesh_check(&p.m)
-  ? c.area == 0.0 {
-    ; mesh_check ignores tiny triangles. Accept them if any has real area.
-    $~ face b = 0
-    * i 0 p.m.nt {
-      $ a %JnV = jn_get(p.m.v, s64(p.m.t[i * 3]))
-      $ u %JnV = jn_add(jn_get(p.m.v, s64(p.m.t[(i * 3) + 1])), a, -1.0)
-      $ w %JnV = jn_add(jn_get(p.m.v, s64(p.m.t[(i * 3) + 2])), a, -1.0)
-      $ n %JnV = jn_cross(u, w)
-      ? jn_dot(n, n) > 0.0 {
-        face = 1
-        *<
-      }
-    }
-    ? !face {
-      kiln_stop(\fmt("part \"{}\" has no surface. Use a positive radius or size and at least one triangle with area", p.name))
-    }
+  ; Only a collapsed solid has triangles without area. An open flat sheet is fine.
+  ? c.degenerate > 0 {
+    kiln_thickness(p)
   }
   $~ ok b = 1
   ? (c.boundary > 0) || (c.nonmanifold > 0) {

@@ -44,6 +44,8 @@ want "says what joins"   0 "nothing: every piece" -- "$k" build "$b/good.vibe" -
 want "says what floats"  0 "FLOATING: knob, nearest is block, 5.0 mm away" -- "$k" build "$b/floating.vibe" --out "$work"
 want "zero radius"       1 'part "bead" has no surface' -- "$k" build "$b/point.vibe" --out "$work"
 want "collapsed mesh"    1 'part "line" has no surface' -- "$k" build "$b/line.vibe" --out "$work" --no-pictures
+want "flat box"          1 'part "plate" is flat. Give it a positive thickness' -- "$k" build "$b/flat_box.vibe" --out "$work"
+want "flat disc"         1 'part "disc" is flat. Give it a positive thickness' -- "$k" build "$b/flat_disc.vibe" --out "$work" --no-pictures
 want "open mesh warned"  0 "is not closed"           -- "$k" build "$b/open.vibe" --out "$work"
 want "keeps all"         0 "8664 triangles"          -- "$k" build "$b/solid.vibe" --out "$work" --full
 rm -rf "$work/bare"
@@ -68,6 +70,9 @@ END
     echo "}" >> "$f"
     want "$name" "$code" "$text" -- "$k" build "$f" --out "$work"
 }
+joins "tilted flat disc"  1 'part "washer" is flat'        '$~ m %Mesh = mesh_cylinder(8.0, 0.0, 24)' 'mesh_rotate_x(&m, 31.0)' 'mesh_rotate_y(&m, 17.0)' 'k.part("washer", m, red)'
+joins "thin solid"        0 'closed     3 of 3'            'k.part("foil", mesh_box(20.0, 12.0, 0.000001), red)'
+joins "flat open sheet"   0 'closed     2 of 3'            '$~ m %Mesh = mesh_box(20.0, 12.0, 1.0)' 'm.nt = 2' 'k.part("label", m, red)'
 joins "a join"            0 "nothing: every piece"         'k.place(k.bottom(peg, 0.0, 0.0), k.side(cup, 0.0, 0.5), SINK)'
 joins "misses the part"   1 'part "peg" has no surface 9.0 mm right'  'k.top(peg, 9.0, 0.0)'
 joins "no such part"      1 "there is no part number 7"    'k.side(7, 0.0, 0.5)'

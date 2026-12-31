@@ -238,6 +238,8 @@ def main():
         ("says what floats", lambda: t.bad("floating", 0, "FLOATING: knob, nearest is block, 5.0 mm away")),
         ("zero radius", lambda: t.bad("point", 1, 'part "bead" has no surface')),
         ("collapsed mesh", lambda: t.bad("line", 1, 'part "line" has no surface', "--no-pictures")),
+        ("flat box", lambda: t.bad("flat_box", 1, 'part "plate" is flat. Give it a positive thickness')),
+        ("flat disc", lambda: t.bad("flat_disc", 1, 'part "disc" is flat. Give it a positive thickness', "--no-pictures")),
         ("open mesh warned", lambda: t.bad("open", 0, "is not closed")),
     ] + [(case[0], lambda case=case: t.join(*case)) for case in join_cases()] + [(name, lambda name=name: t.program(name)) for name in programs]
     skip = {} if WINDOWS else {"eats memory": "Wine does not keep a program to its memory limit"}
