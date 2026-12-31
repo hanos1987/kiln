@@ -1,0 +1,4 @@
+; With --no-pictures the compiler can skip the renderer.
+<<"build.vibe"
+
+@ kiln_pictures (k *%Kiln, dir %Str, name %Str, line %Str, workers s64, big b, glb %Str, t0 s64, t1 s64) v { }

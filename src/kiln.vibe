@@ -76,19 +76,22 @@ $$ KC_FILE_MAX s64 = 1073741824  ; the largest file a run may write: 1 GB (Windo
 }
 
 @ kc_compile (o *%KcOpts, exe %Str, check b) %BoxEnd {
-  $~ av [7]%Str
+  $ lib %Str = \fmt("{}/lib", env("KILN_HOME"))
+  $~ av [9]%Str
   av[0] = env("KILN_VIBEC")
   av[1] = o.file
-  av[2] = "-I"
-  av[3] = \fmt("{}/lib", env("KILN_HOME"))
-  av[4] = "-o"
-  av[5] = exe
-  av[6] = "--check"
-  $~ n = 6
-  ? check {
-    n = 7
+  $~ n s64 = 2
+  ? !o.draw {
+    av[2] = "-I"
+    av[3] = \fmt("{}/describe-only", lib)
+    n = 4
   }
-  ^ kc_run(&av[0], n, o)
+  av[n] = "-I"
+  av[n + 1] = lib
+  av[n + 2] = "-o"
+  av[n + 3] = exe
+  av[n + 4] = "--check"
+  ^ kc_run(&av[0], n + 4 + s64(check), o)
 }
 
 @ kc_start (o *%KcOpts, exe %Str, name %Str) %BoxEnd {

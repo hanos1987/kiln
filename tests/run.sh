@@ -50,7 +50,7 @@ want "open mesh warned"  0 "is not closed"           -- "$k" build "$b/open.vibe
 want "keeps all"         0 "8664 triangles"          -- "$k" build "$b/solid.vibe" --out "$work" --full
 rm -rf "$work/bare"
 want "no pictures"       0 "s for the file"          -- "$k" build "$b/good.vibe" --out "$work/bare" --large --no-pictures
-if [ "$(ls "$work/bare")" = "good.glb" ]; then echo "ok   writes only the .glb"
+if [ "$(ls "$work/bare")" = "good.glb" ] && cmp "$work/good.glb" "$work/bare/good.glb"; then echo "ok   writes only the same .glb"
 else echo "FAIL writes only the .glb"; ls "$work/bare"; bad=1; fi
 
 # joins NAME EXIT_CODE TEXT LINE...: a model of a box and an open cup, and then these lines

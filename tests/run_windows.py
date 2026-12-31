@@ -135,6 +135,14 @@ class Tests:
         why = self.bad("good", 0, "closed     2 of 2")
         if why:
             return why
+        bare = os.path.join(WORK, "bare")
+        why = self.bad("good", 0, "closed     2 of 2", "--out", win(bare), "--large", "--no-pictures")
+        if why:
+            return why
+        if read(os.path.join(WORK, "good.glb")) != read(os.path.join(bare, "good.glb")):
+            return "--no-pictures changed the GLB"
+        if any(path.endswith(".png") for path in os.listdir(bare)):
+            return "--no-pictures wrote a picture"
         folder = os.path.join(WORK, "my models")
         model = os.path.join(folder, "good.vibe")
         write(model, read(os.path.join(BAD, "good.vibe")).replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
