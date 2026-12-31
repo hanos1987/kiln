@@ -4,11 +4,11 @@
 name: platforms-native
 on:
   push:
-    branches: ["platforms/windows**"]
+    branches: ["platforms/vibe-**"]
 permissions:
   contents: read
 env:
-  VIBE_BRANCH: platforms/windows
+  VIBE_BRANCH: platforms/0.6.0
 jobs:
   linux:
     runs-on: ubuntu-24.04
