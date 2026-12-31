@@ -1,0 +1,11 @@
+<<"kiln.vibe"
+
+@ model (k *%Kiln) v {
+  $~ m %Mesh = mesh_box(1.0, 1.0, 1.0)
+  * i 0 m.nv {
+    * j 0 3 {
+      m.v[(i * 3) + j] = f32((j + 1) * i)
+    }
+  }
+  k.part("line", m, k.paint(0x55BBAA, 0.5))
+}

@@ -42,6 +42,8 @@ want "no parts"          1 "no parts"                -- "$k" build "$b/empty.vib
 want "crash names line"  1 "crash.vibe:"             -- "$k" build "$b/crash.vibe" --out "$work"
 want "says what joins"   0 "nothing: every piece" -- "$k" build "$b/good.vibe" --out "$work"
 want "says what floats"  0 "FLOATING: knob, nearest is block, 5.0 mm away" -- "$k" build "$b/floating.vibe" --out "$work"
+want "zero radius"       1 'part "bead" has no surface' -- "$k" build "$b/point.vibe" --out "$work"
+want "collapsed mesh"    1 'part "line" has no surface' -- "$k" build "$b/line.vibe" --out "$work" --no-pictures
 want "open mesh warned"  0 "is not closed"           -- "$k" build "$b/open.vibe" --out "$work"
 want "keeps all"         0 "8664 triangles"          -- "$k" build "$b/solid.vibe" --out "$work" --full
 rm -rf "$work/bare"

@@ -29,6 +29,23 @@
 ; check one part; a broken one gets a warning line. Returns 1 when the part is sound.
 @ kiln_check (p *%Part) b {
   $ c %MeshCheck = mesh_check(&p.m)
+  ? c.area == 0.0 {
+    ; mesh_check ignores tiny triangles. Accept them if any has real area.
+    $~ face b = 0
+    * i 0 p.m.nt {
+      $ a %JnV = jn_get(p.m.v, s64(p.m.t[i * 3]))
+      $ u %JnV = jn_add(jn_get(p.m.v, s64(p.m.t[(i * 3) + 1])), a, -1.0)
+      $ w %JnV = jn_add(jn_get(p.m.v, s64(p.m.t[(i * 3) + 2])), a, -1.0)
+      $ n %JnV = jn_cross(u, w)
+      ? jn_dot(n, n) > 0.0 {
+        face = 1
+        *<
+      }
+    }
+    ? !face {
+      kiln_stop(\fmt("part \"{}\" has no surface. Use a positive radius or size and at least one triangle with area", p.name))
+    }
+  }
   $~ ok b = 1
   ? (c.boundary > 0) || (c.nonmanifold > 0) {
     \print("  warning: part \"{}\" is not closed ({} open edges, {} shared by too many triangles)\n", p.name, c.boundary, c.nonmanifold)

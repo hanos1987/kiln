@@ -1,0 +1,5 @@
+<<"kiln.vibe"
+
+@ model (k *%Kiln) v {
+  k.part("bead", mesh_sphere(0.0, 32, 16), k.paint(0xC8412E, 0.4))
+}
