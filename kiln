@@ -20,7 +20,13 @@ fi
 
 if [ ! -x "$home/bin/kiln" ] || [ "$home/src/kiln.vibe" -nt "$home/bin/kiln" ]; then
     mkdir -p -- "$home/bin"
-    "$vibec" "$home/src/kiln.vibe" -o "$home/bin/kiln.new.$$"
+    if ! "$vibec" "$home/src/kiln.vibe" -o "$home/bin/kiln.new.$$"; then
+        echo "kiln: could not build the kiln command with $vibec. The lines above say why." >&2
+        echo "Kiln needs Vibe 0.6.0 or newer. To get it on Linux, type this in the vibe folder:" >&2
+        echo "  git pull && rm -r bin && ./vibec --version" >&2
+        echo "On a Mac, get it from https://github.com/hanos1987/vibe/releases/latest" >&2
+        exit 2
+    fi
     mv -f -- "$home/bin/kiln.new.$$" "$home/bin/kiln"
 fi
 

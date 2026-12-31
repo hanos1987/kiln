@@ -28,6 +28,9 @@ echo "== the kiln command"
 b="$here/bad"
 k="$home/kiln"
 want "help"              0 "kiln build"              -- "$k" help
+mkdir -p "$work/old/src"
+cp "$k" "$work/old/kiln"; cp "$home/src/kiln.vibe" "$work/old/src/"
+want "Vibe too old"      2 "Kiln needs Vibe"         -- env KILN_VIBEC=false "$work/old/kiln" help
 want "unknown command"   2 "no command called"       -- "$k" bake
 want "missing file"      1 "no file called"          -- "$k" build nowhere.vibe
 want "bad option value"  2 "whole number"            -- "$k" build x.vibe --time soon
