@@ -52,10 +52,10 @@ If a build is stopped for time or memory, look for an endless loop, then use big
 
 ## Windows
 
-Kiln needs VIBE's compiler, `vibec.exe`. It comes from [VIBE's download page](https://github.com/hanos1987/vibe/releases/tag/v0.6.0) and isn't signed, so ask the person first. Then type this in PowerShell, in the folder where `kiln` should go:
+Kiln needs VIBE's compiler, `vibec.exe`. It comes from [VIBE's download page](https://github.com/hanos1987/vibe/releases/tag/v0.6.1) and isn't signed, so ask the person first. Then type this in PowerShell, in the folder where `kiln` should go:
 
 ```powershell
-irm https://raw.githubusercontent.com/hanos1987/vibe/v0.6.0/install.ps1 | iex
+irm https://raw.githubusercontent.com/hanos1987/vibe/v0.6.1/install.ps1 | iex
 git clone https://github.com/hanos1987/kiln
 cd kiln
 $env:KILN_VIBEC = "$env:LOCALAPPDATA\Programs\vibe\bin\vibec.exe"
@@ -72,14 +72,14 @@ If Windows says Smart App Control blocked it, tell the person to leave that on, 
 
 ## Mac
 
-Kiln needs VIBE's compiler, `vibec`. It comes from [VIBE's download page](https://github.com/hanos1987/vibe/releases/tag/v0.6.0) and isn't registered with Apple, so ask the person first. Then type this in Terminal:
+Kiln needs VIBE's compiler, `vibec`. It comes from [VIBE's download page](https://github.com/hanos1987/vibe/releases/tag/v0.6.1) and isn't registered with Apple, so ask the person first. Then type this in Terminal:
 
 ```sh
-git clone -b v0.6.0 https://github.com/hanos1987/vibe
+git clone -b v0.6.1 https://github.com/hanos1987/vibe
 git clone https://github.com/hanos1987/kiln
 mkdir -p vibe/bin
-curl -fL -o vibe/bin/vibec https://github.com/hanos1987/vibe/releases/download/v0.6.0/vibec-macos
-curl -fL https://github.com/hanos1987/vibe/releases/download/v0.6.0/SHA256SUMS.txt
+curl -fL -o vibe/bin/vibec https://github.com/hanos1987/vibe/releases/download/v0.6.1/vibec-macos
+curl -fL https://github.com/hanos1987/vibe/releases/download/v0.6.1/SHA256SUMS.txt
 shasum -a 256 vibe/bin/vibec
 ```
 

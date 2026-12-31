@@ -150,7 +150,7 @@ jobs:
         with: { path: kiln }
       - shell: powershell
         run: |
-          irm https://raw.githubusercontent.com/hanos1987/vibe/v0.6.0/install.ps1 | iex
+          irm https://raw.githubusercontent.com/hanos1987/vibe/v0.6.1/install.ps1 | iex
           cd kiln
           $env:KILN_VIBEC = "$env:LOCALAPPDATA\Programs\vibe\bin\vibec.exe"
           .\kiln.cmd build examples\mug.vibe
@@ -162,10 +162,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: kiln }
       - run: |
-          git clone -b v0.6.0 https://github.com/hanos1987/vibe
+          git clone -b v0.6.1 https://github.com/hanos1987/vibe
           mkdir -p vibe/bin
-          curl -fL -o vibe/bin/vibec https://github.com/hanos1987/vibe/releases/download/v0.6.0/vibec-macos
-          sum=$(curl -fL https://github.com/hanos1987/vibe/releases/download/v0.6.0/SHA256SUMS.txt | grep vibec-macos | cut -c1-64)
+          curl -fL -o vibe/bin/vibec https://github.com/hanos1987/vibe/releases/download/v0.6.1/vibec-macos
+          sum=$(curl -fL https://github.com/hanos1987/vibe/releases/download/v0.6.1/SHA256SUMS.txt | grep vibec-macos | cut -c1-64)
           [ "$(shasum -a 256 vibe/bin/vibec | cut -c1-64)" = "$sum" ]
           chmod +x vibe/bin/vibec
           cd kiln
