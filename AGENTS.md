@@ -12,8 +12,9 @@ Run `uname -sm` and `git --version`.
 |---|---|
 | `Linux x86_64`, and git answers | go to step 2 |
 | Linux, but no git | ask the person if you may install it (on Ubuntu: `sudo apt install git`) |
-| Windows (no `uname`, or it says MINGW or MSYS) | do "Windows" below first |
-| a Mac, or an ARM processor (`aarch64`, `arm64`) | stop and tell the person Kiln doesn't support it yet |
+| Windows (no `uname`, or it says MINGW or MSYS) | do "Windows" below instead of step 2 |
+| a Mac (`Darwin`) | do "Mac" below instead of step 2 |
+| Linux on ARM (`aarch64`) | stop and tell the person Kiln doesn't support it yet |
 
 ## 2. Get both repos, side by side
 
@@ -51,26 +52,45 @@ If a build is stopped for time or memory, look for an endless loop, then use big
 
 ## Windows
 
-Today Kiln runs on Windows inside Ubuntu, through WSL (Windows Subsystem for Linux), which comes from Microsoft. It needs Windows 11, or Windows 10 version 2004 or later, on a 64-bit Intel or AMD processor.
+Kiln needs VIBE's compiler, `vibec.exe`. It comes from [VIBE's download page](https://github.com/hanos1987/vibe/releases/tag/v0.6.0) and isn't signed, so ask the person first. Then type this in PowerShell, in the folder where `kiln` should go:
 
-Run `wsl --list --verbose` in PowerShell. If it lists Ubuntu, skip to "Then you can go on".
+```powershell
+irm https://raw.githubusercontent.com/hanos1987/vibe/v0.6.0/install.ps1 | iex
+git clone https://github.com/hanos1987/kiln
+cd kiln
+$env:KILN_VIBEC = "$env:LOCALAPPDATA\Programs\vibe\bin\vibec.exe"
+.\kiln.cmd build examples\mug.vibe
+```
 
-If it doesn't, the person has to do these steps by hand. Explain them and wait:
+The first line gets the compiler, checks its checksum and puts it in `%LOCALAPPDATA%\Programs\vibe`. It doesn't need administrator rights. Set `KILN_VIBEC` again in every new window. Where this page says `./kiln`, type `.\kiln.cmd`.
 
-1. Open the Start menu, type PowerShell, right-click it and choose "Run as administrator". Say yes when Windows asks.
-2. Run `wsl --install -d Ubuntu`, then restart the computer if Windows asks for it.
-3. Open Ubuntu from the Start menu and make up a user name and a password.
+If Windows says Smart App Control blocked it, tell the person to leave that on, and use Ubuntu on Windows (WSL):
 
-If Windows says virtualization is off, they have to turn it on in the computer's BIOS settings. [Microsoft's page](https://learn.microsoft.com/windows/wsl/install) has more help.
+1. They open the Start menu, type PowerShell, right-click it, choose "Run as administrator", run `wsl --install -d Ubuntu`, and restart the computer if Windows asks for it.
+2. They open Ubuntu from the Start menu and make up a user name and a password. If Windows says virtualization is off, [Microsoft's page](https://learn.microsoft.com/windows/wsl/install) has help.
+3. Do step 2 and step 3 inside Ubuntu, starting with `cd ~`. Clone there too: Windows' own git can change the line endings, and then `./kiln` won't start. `explorer.exe out` opens the results in a Windows folder.
 
-**Then you can go on.** Do everything in step 2 and step 3 inside Ubuntu, in its home folder:
+## Mac
 
-- In the Ubuntu window, start with `cd ~`. From PowerShell, run one command at a time like this: `wsl -d Ubuntu -- bash -c "cd ~/kiln && ./kiln build examples/mug.vibe"`.
-- **Run `git clone` inside Ubuntu, not with Windows' own git.** Windows' git can change the line endings, and then `./vibec` and `./kiln` won't start.
-- To open the results in a Windows folder, run `explorer.exe out` from the `kiln` folder in Ubuntu.
+Kiln needs VIBE's compiler, `vibec`. It comes from [VIBE's download page](https://github.com/hanos1987/vibe/releases/tag/v0.6.0) and isn't registered with Apple, so ask the person first. Then type this in Terminal:
 
-What we've tested: on GitHub's Windows computer (Windows Server 2025, WSL 2, Ubuntu 26.04), the commands in step 2 gave exactly the same mug files as on Linux, and all of Kiln's tests passed. That computer already had WSL, so we haven't tried the restart, the first start of Ubuntu or `explorer.exe` ourselves.
+```sh
+git clone -b v0.6.0 https://github.com/hanos1987/vibe
+git clone https://github.com/hanos1987/kiln
+mkdir -p vibe/bin
+curl -fL -o vibe/bin/vibec https://github.com/hanos1987/vibe/releases/download/v0.6.0/vibec-macos
+curl -fL https://github.com/hanos1987/vibe/releases/download/v0.6.0/SHA256SUMS.txt
+shasum -a 256 vibe/bin/vibec
+```
+
+The number `shasum` prints must be the one next to `vibec-macos` in the list above it. If it isn't, delete the file and stop. If it is, go on:
+
+```sh
+chmod +x vibe/bin/vibec
+cd kiln
+./kiln build examples/mug.vibe
+```
 
 ## Safety
 
-A Kiln program can read and change files, like any other program. Kiln limits its time, memory and file size, and nothing else. Read a program from someone else before you build it.
+A Kiln program can read and change files, like any other program. Kiln limits its time, memory and file size (not the file size on Windows), and nothing else. Read a program from someone else before you build it.

@@ -14,13 +14,15 @@ If you use an AI agent that can run commands on your computer, paste this and ch
 Clone https://github.com/hanos1987/vibe and https://github.com/hanos1987/kiln next to each other in this folder, read kiln/AGENTS.md and follow it, build the mug example and show me the picture, then make me a 3D model of a wooden stool.
 ```
 
-[AGENTS.md](AGENTS.md) tells the agent how to check your computer, build a model, look at the picture and improve it. It's told to ask you before it installs anything. On Windows there are a few steps you'll have to do by hand the first time, and the agent will explain them.
+[AGENTS.md](AGENTS.md) tells the agent how to check your computer, build a model, look at the picture and improve it. It's told to ask you before it installs anything. On Windows and Mac it also asks before it downloads VIBE's compiler.
 
 ## Install it yourself
 
-You need a 64-bit Intel or AMD processor (x86-64) and `git`, on Linux or on Windows with Ubuntu through WSL. For Windows, do [these steps](AGENTS.md#windows) first, then type everything in the Ubuntu window, starting with `cd ~`.
+Kiln runs on Linux and Windows with a 64-bit Intel or AMD processor (x86-64), and on Macs with an Intel processor or an Apple chip. It needs VIBE 0.6.0 or newer.
 
-Put the two folders next to each other:
+**On Windows or a Mac**, type the commands under [Windows](AGENTS.md#windows) or [Mac](AGENTS.md#mac). They get VIBE's compiler, get Kiln, and build the mug.
+
+**On Linux** you only need `git`. Put the two folders next to each other:
 
 ```sh
 git clone https://github.com/hanos1987/vibe
@@ -36,7 +38,7 @@ It prints a description of the mug in words, and you'll get two files in the `ou
 - `mug.glb` is the model.
 - `mug-sheet.png` is the sheet of pictures.
 
-If VIBE is somewhere else, set `KILN_VIBEC` to the full path of its `vibec` file.
+If VIBE is somewhere else, set `KILN_VIBEC` to the full path of its `vibec` file (`bin\vibec.exe` on Windows).
 
 ## The examples
 
@@ -68,7 +70,7 @@ Save this as `block.vibe`:
 }
 ```
 
-Then run `./kiln build block.vibe`.
+Then run `./kiln build block.vibe` (on Windows, `.\kiln.cmd build block.vibe`).
 
 - `k.paint` takes a color and a roughness, from 0 (shiny) to 1 (dull). `k.metal` does the same for metal.
 - `mesh_rbox` makes a box with rounded edges: 60 mm wide, 40 deep and 30 high, with a 4 mm rounding.
@@ -110,7 +112,8 @@ A part that hangs in the air gets a line that starts with `FLOATING`. The distan
 
 ## What doesn't work yet
 
-- It runs on Linux on x86-64, and on Windows inside Ubuntu (WSL). There's no Mac or ARM version yet.
+- There's no version for Linux on ARM.
+- On Windows it can't limit the size of the files a program writes. On a Mac it checks the memory about 100 times a second, so a program can go over the limit for a moment.
 - It only saves `.glb` files.
 - There are no picture textures. A color can change from place to place (`k.tint`), but it's stored on the model's points, so fine detail needs more triangles.
 - Models don't move. There are no bones or animation.
@@ -120,6 +123,8 @@ A part that hangs in the air gets a line that starts with `FLOATING`. The distan
 ```sh
 sh tests/run.sh
 ```
+
+On Windows, with Python: `python tests\run_windows.py`.
 
 If you have the [Khronos glTF validator](https://github.com/KhronosGroup/glTF-Validator), put `gltf_validator` on your `PATH` or set `KILN_GLTF_VALIDATOR` to its full path, and the tests will also run it on every example.
 
